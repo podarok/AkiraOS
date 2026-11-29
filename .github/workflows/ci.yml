@@ -2,6 +2,14 @@ name: Akira CI
 
 on:
   push:
+  pull_request:
+
+# Single source of truth for the build container, pinned by tag and digest so
+# builds are reproducible. v0.28.6 is the image series Zephyr v4.3.0 uses in its
+# own CI. To update, resolve the new digest with:
+#   docker buildx imagetools inspect ghcr.io/zephyrproject-rtos/ci:<tag>
+env:
+  ZEPHYR_CI_IMAGE: ghcr.io/zephyrproject-rtos/ci:v0.28.6@sha256:427a55fe95911ea97aa99fa0aedce95cb5550cbdd74f3525d23e35b2221f2335
 
 jobs:
   build:
@@ -15,16 +23,46 @@ jobs:
           - board: esp32s3_devkitm/esp32s3/procpu
             name: board-esp32s3_procpu
             fetch_espressif_blobs: true
+            zephyr_toolchain: xtensa-espressif_esp32s3_zephyr-elf
           - board: akiraconsole/esp32s3/procpu
             name: board-akiraconsole
             fetch_espressif_blobs: true
+            zephyr_toolchain: xtensa-espressif_esp32s3_zephyr-elf
+          - board: akiraconsole_prod/esp32s3/procpu
+            name: board-akiraconsole_prod
+            fetch_espressif_blobs: true
+            zephyr_toolchain: xtensa-espressif_esp32s3_zephyr-elf
           - board: b_u585i_iot02a
             name: board-b_u585i_iot02a
             fetch_espressif_blobs: false
+            zephyr_toolchain: arm-zephyr-eabi
           - board: native_sim
             name: native_sim
             fetch_espressif_blobs: false
-    
+            zephyr_toolchain: x86_64-zephyr-elf
+          - board: nrf54l15dk/nrf54l15/cpuapp
+            name: board-nrf54l15dk
+            fetch_espressif_blobs: false
+            zephyr_toolchain: arm-zephyr-eabi
+          # Boards whose builds were restored in commit 416d8ed — kept in CI so
+          # they cannot silently regress again.
+          - board: rpi_pico
+            name: board-rpi_pico
+            fetch_espressif_blobs: false
+            zephyr_toolchain: arm-zephyr-eabi
+          - board: rpi_pico2/rp2350a/m33
+            name: board-rpi_pico2
+            fetch_espressif_blobs: false
+            zephyr_toolchain: arm-zephyr-eabi
+          - board: nucleo_h743zi
+            name: board-nucleo_h743zi
+            fetch_espressif_blobs: false
+            zephyr_toolchain: arm-zephyr-eabi
+          - board: xiao_esp32c6/esp32c6/hpcore
+            name: board-xiao_esp32c6
+            fetch_espressif_blobs: true
+            zephyr_toolchain: riscv64-zephyr-elf
+
     env:
       ZEPHYR_TOOLCHAIN_VARIANT: zephyr
       ZEPHYR_SDK_INSTALL_DIR: /opt/toolchains/zephyr-sdk-0.17.4
@@ -42,8 +80,8 @@ jobs:
       
       - name: Start container
         run: |
-          docker pull ghcr.io/zephyrproject-rtos/ci:latest
-          docker run -d --name zephyr-ci -v $PWD:/workspace -w /workspace --user root ghcr.io/zephyrproject-rtos/ci:latest tail -f /dev/null
+          docker pull "$ZEPHYR_CI_IMAGE"
+          docker run -d --name zephyr-ci -v $PWD:/workspace -w /workspace --user root "$ZEPHYR_CI_IMAGE" tail -f /dev/null
       
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -66,7 +104,7 @@ jobs:
               wget -q https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v0.17.4/zephyr-sdk-0.17.4_linux-x86_64.tar.xz;
               tar xf zephyr-sdk-0.17.4_linux-x86_64.tar.xz -C /opt/toolchains;
               cd /opt/toolchains/zephyr-sdk-0.17.4;
-              ./setup.sh -t all -h -c;
+              ./setup.sh -t ${{ matrix.zephyr_toolchain }} -h -c;
             else
               echo "Zephyr SDK already installed";
             fi
@@ -96,3 +134,195 @@ jobs:
         run: |
           docker stop zephyr-ci || true
           docker rm zephyr-ci || true
+
+  # ── version / changelog consistency ─────────────────────────────────────────
+  version-consistency:
+    runs-on: ubuntu-latest
+    name: Version consistency
+    steps:
+      - uses: actions/checkout@v4
+      - name: VERSION matches a CHANGELOG heading
+        run: |
+          set -euo pipefail
+          major=$(sed -n 's/^VERSION_MAJOR *= *//p' VERSION | tr -d ' ')
+          minor=$(sed -n 's/^VERSION_MINOR *= *//p' VERSION | tr -d ' ')
+          patch=$(sed -n 's/^PATCHLEVEL *= *//p' VERSION | tr -d ' ')
+          ver="${major}.${minor}.${patch}"
+          echo "VERSION file reports: $ver"
+          if ! grep -qE "^## \[${ver}\]" CHANGELOG.md; then
+            echo "::error file=CHANGELOG.md::No '## [${ver}]' section found in CHANGELOG.md for VERSION ${ver}"
+            exit 1
+          fi
+          echo "OK: CHANGELOG.md has a section for ${ver}"
+
+  # ── license / SPDX hygiene ───────────────────────────────────────────────────
+  license-check:
+    runs-on: ubuntu-latest
+    name: License / SPDX check
+    steps:
+      - uses: actions/checkout@v4
+      - name: No copyleft (GPL/AGPL/LGPL) SPDX identifiers in shipped source
+        run: |
+          set -euo pipefail
+          # Apache-2.0 combined distribution is incompatible with GPL/AGPL, and
+          # LGPL static-linking obligations do not fit a firmware image. Fail if
+          # any first-party source under src/ or include/ declares one. This is
+          # the guard against re-introducing the GPL contamination fixed in the
+          # production-readiness pass.
+          if grep -rnE 'SPDX-License-Identifier:.*(AGPL|LGPL|GPL-[0-9])' src/ include/ ; then
+            echo "::error::Copyleft SPDX identifier found in shipped source (see matches above)."
+            exit 1
+          fi
+          echo "OK: no copyleft SPDX identifiers under src/ or include/"
+      - name: Report SPDX header coverage (informational)
+        run: |
+          total=$(find src include -name '*.c' -o -name '*.h' -o -name '*.cpp' | wc -l)
+          withhdr=$(grep -rlE 'SPDX-License-Identifier:' src/ include/ --include='*.c' --include='*.h' --include='*.cpp' | wc -l)
+          echo "SPDX headers present in ${withhdr}/${total} source files."
+          echo "::notice::SPDX header coverage: ${withhdr}/${total} — backfill Apache-2.0 headers over time (REUSE)."
+
+  # ── ztest suite on native_sim ───────────────────────────────────────────────
+  test:
+    runs-on: ubuntu-latest
+    name: Tests (native_sim)
+
+    permissions:
+      checks: write
+      contents: read
+
+    env:
+      ZEPHYR_TOOLCHAIN_VARIANT: zephyr
+      ZEPHYR_SDK_INSTALL_DIR: /opt/toolchains/zephyr-sdk-0.17.4
+
+    steps:
+      - name: Free Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/share/boost
+          sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+          sudo docker system prune -af
+          df -h
+
+      - name: Start container
+        run: |
+          docker pull "$ZEPHYR_CI_IMAGE"
+          docker run -d --name zephyr-test -v $PWD:/workspace -w /workspace \
+            --user root "$ZEPHYR_CI_IMAGE" tail -f /dev/null
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Initialize west workspace
+        run: |
+          docker exec -w /workspace zephyr-test bash -c \
+            "west init -l . && west update"
+
+      - name: Setup Zephyr SDK
+        run: |
+          docker exec \
+            -e ZEPHYR_SDK_INSTALL_DIR=/opt/toolchains/zephyr-sdk-0.17.4 \
+            -e ZEPHYR_TOOLCHAIN_VARIANT=zephyr \
+            -w /workspace zephyr-test bash -c '
+            if [ ! -f "$ZEPHYR_SDK_INSTALL_DIR/sdk_version" ]; then
+              echo "Zephyr SDK not found, installing...";
+              wget -q https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v0.17.4/zephyr-sdk-0.17.4_linux-x86_64.tar.xz;
+              tar xf zephyr-sdk-0.17.4_linux-x86_64.tar.xz -C /opt/toolchains;
+              cd /opt/toolchains/zephyr-sdk-0.17.4;
+              ./setup.sh -t x86_64-zephyr-elf -h -c;
+            else
+              echo "Zephyr SDK already installed";
+            fi
+          '
+
+      - name: Zephyr env
+        run: |
+          docker exec \
+            -e ZEPHYR_SDK_INSTALL_DIR=/opt/toolchains/zephyr-sdk-0.17.4 \
+            -e ZEPHYR_TOOLCHAIN_VARIANT=zephyr \
+            -w /workspace zephyr-test west zephyr-export
+
+      - name: Install gcovr
+        run: |
+          docker exec -w /workspace zephyr-test bash -c \
+            'pip3 install gcovr --quiet --break-system-packages || pip3 install gcovr --quiet'
+
+      - name: Run ztest suite via Twister
+        run: |
+          docker exec \
+            -e ZEPHYR_SDK_INSTALL_DIR=/opt/toolchains/zephyr-sdk-0.17.4 \
+            -e ZEPHYR_TOOLCHAIN_VARIANT=zephyr \
+            -w /workspace zephyr-test bash -c '
+              west twister \
+                --testsuite-root tests/ \
+                --platform native_sim \
+                --coverage \
+                --coverage-tool gcovr \
+                --outdir twister-out \
+                -v
+            '
+
+      # Builds product firmware that consumes AkiraOS as a Zephyr module. Like
+      # the board matrix, this build allows compiler warnings: AkiraOS and WAMR
+      # sources still have some, and the unit tests above stay -Werror.
+      - name: Build out-of-tree product sample and template
+        run: |
+          docker exec \
+            -e ZEPHYR_SDK_INSTALL_DIR=/opt/toolchains/zephyr-sdk-0.17.4 \
+            -e ZEPHYR_TOOLCHAIN_VARIANT=zephyr \
+            -w /workspace zephyr-test bash -c '
+              west twister \
+                --testsuite-root samples/ \
+                --testsuite-root templates/ \
+                --platform native_sim \
+                --disable-warnings-as-errors \
+                --outdir twister-samples \
+                -v
+            '
+
+      - name: Upload test results (JUnit)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: twister-results
+          path: ${{ github.workspace }}/twister-out/**/twister.xml
+
+      - name: Annotate PR with test results
+        if: always()
+        uses: dorny/test-reporter@v1
+        with:
+          name: ztest results
+          path: twister-out/**/twister.xml
+          reporter: java-junit
+
+      - name: Generate coverage report (XML)
+        run: |
+          docker exec \
+            -e ZEPHYR_SDK_INSTALL_DIR=/opt/toolchains/zephyr-sdk-0.17.4 \
+            -w /workspace zephyr-test bash -c '
+              gcovr \
+                --root . \
+                --xml coverage.xml \
+                --xml-pretty \
+                --exclude "twister-out/.*" \
+                --exclude "modules/.*" \
+                --exclude "tests/.*" \
+                twister-out/ || true
+            '
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: ${{ github.workspace }}/coverage.xml
+          fail_ci_if_error: false
+          verbose: false
+
+      - name: Cleanup container
+        if: always()
+        run: |
+          docker stop zephyr-test || true
+          docker rm zephyr-test || true

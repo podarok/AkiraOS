@@ -9,11 +9,13 @@
 #include "cloud_client.h"
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include "lib/mem_helper.h"
 #include <string.h>
 
 /* Include app management */
 #include <runtime/app_loader/app_loader.h>
 #include <runtime/app_manager/app_manager.h>
+#include <runtime/app_manager/app_cmd_bridge.h>
 #include <runtime/akira_runtime.h>
 
 LOG_MODULE_REGISTER(cloud_app, CONFIG_AKIRA_LOG_LEVEL);
@@ -69,6 +71,19 @@ static struct
     struct k_mutex mutex;
 } handler;
 
+static struct k_work_delayable s_update_check_work;
+
+static void update_check_work_fn(struct k_work *work)
+{
+    ARG_UNUSED(work);
+
+#if CONFIG_AKIRA_CLOUD_APP_UPDATE_CHECK_INTERVAL_MS > 0
+    cloud_app_check_updates();
+    k_work_schedule(&s_update_check_work,
+                    K_MSEC(CONFIG_AKIRA_CLOUD_APP_UPDATE_CHECK_INTERVAL_MS));
+#endif
+}
+
 /*===========================================================================*/
 /* Private Functions                                                         */
 /*===========================================================================*/
@@ -112,10 +127,6 @@ static void complete_download(struct download_context *ctx, bool success, const 
     {
         LOG_INF("Auto-installing app: %s", ctx->app_id);
 
-        /* Build version from bytes */
-        uint32_t version = (ctx->version[0] << 24) | (ctx->version[1] << 16) |
-                          (ctx->version[2] << 8) | ctx->version[3];
-        
         /* Create manifest */
         app_manifest_t manifest = {0};
         strncpy(manifest.name, ctx->name, APP_NAME_MAX_LEN - 1);
@@ -152,7 +163,7 @@ static void complete_download(struct download_context *ctx, bool success, const 
     /* Cleanup */
     if (ctx->buffer)
     {
-        k_free(ctx->buffer);
+        akira_free_buffer(ctx->buffer);
         ctx->buffer = NULL;
     }
     ctx->active = false;
@@ -201,9 +212,10 @@ static int handle_app_metadata(const cloud_message_t *msg, msg_source_t source)
     /* Allocate buffer */
     if (ctx->buffer)
     {
-        k_free(ctx->buffer);
+        akira_free_buffer(ctx->buffer);
+        ctx->buffer = NULL;
     }
-    ctx->buffer = k_malloc(meta->size);
+    ctx->buffer = akira_malloc_buffer(meta->size);
     if (!ctx->buffer)
     {
         k_mutex_unlock(&handler.mutex);
@@ -256,8 +268,9 @@ static int handle_app_chunk(const cloud_message_t *msg, msg_source_t source)
         return -ENOENT;
     }
 
-    /* Validate chunk */
-    if (chunk->offset + data_len > ctx->buffer_size)
+    /* Validate chunk — avoid overflow in offset + data_len addition */
+    if (data_len > ctx->buffer_size ||
+        (size_t)chunk->offset > ctx->buffer_size - data_len)
     {
         k_mutex_unlock(&handler.mutex);
         LOG_ERR("Chunk exceeds buffer: offset=%u, len=%zu, size=%zu",
@@ -357,7 +370,7 @@ static int handle_app_list_response(const cloud_message_t *msg, msg_source_t sou
     payload_app_entry_t *entries = (payload_app_entry_t *)(msg->payload + sizeof(uint16_t));
 
     /* Allocate result array */
-    app_catalog_entry_t *catalog = k_malloc(count * sizeof(app_catalog_entry_t));
+    app_catalog_entry_t *catalog = akira_malloc_buffer(count * sizeof(app_catalog_entry_t));
     if (!catalog && count > 0)
     {
         handler.catalog_req.callback(NULL, -1, handler.catalog_req.user_data);
@@ -379,7 +392,7 @@ static int handle_app_list_response(const cloud_message_t *msg, msg_source_t sou
 
     handler.catalog_req.callback(catalog, count, handler.catalog_req.user_data);
 
-    k_free(catalog);
+    akira_free_buffer(catalog);
     handler.catalog_req.pending = false;
 
     return 0;
@@ -402,6 +415,12 @@ int cloud_app_handler_init(void)
     /* Register with cloud client */
     cloud_client_register_handler(MSG_CAT_APP, cloud_app_handle_message);
 
+#if CONFIG_AKIRA_CLOUD_APP_UPDATE_CHECK_INTERVAL_MS > 0
+    k_work_init_delayable(&s_update_check_work, update_check_work_fn);
+    k_work_schedule(&s_update_check_work,
+                    K_MSEC(CONFIG_AKIRA_CLOUD_APP_UPDATE_CHECK_INTERVAL_MS));
+#endif
+
     handler.initialized = true;
     LOG_INF("Cloud app handler initialized");
 
@@ -410,6 +429,8 @@ int cloud_app_handler_init(void)
 
 int cloud_app_handler_deinit(void)
 {
+    k_work_cancel_delayable(&s_update_check_work);
+
     if (!handler.initialized)
     {
         return 0;
@@ -565,6 +586,31 @@ int cloud_app_request_catalog(app_catalog_cb_t callback, void *user_data)
     return cloud_client_request_app_list();
 }
 
+static void send_app_cmd_reply(const char *app_id, const void *reply, size_t reply_len,
+                               app_cmd_reply_status_t status, void *user_data)
+{
+    msg_source_t source = *(msg_source_t *)user_data;
+
+    if (status != APP_CMD_REPLY_OK) {
+        LOG_WRN("app.cmd to %s: %s", app_id,
+                status == APP_CMD_REPLY_NOT_LISTENING ? "not listening" : "timeout");
+        return; /* no reply sent to Hub on failure — Hub sees no MSG_TYPE_APP_CMD echo, times out itself */
+    }
+
+    uint8_t buf[sizeof(payload_app_cmd_t) + CONFIG_AKIRA_IPC_MSG_MAX_SIZE];
+    payload_app_cmd_t *out = (payload_app_cmd_t *)buf;
+    strncpy(out->app_id, app_id, CLOUD_APP_ID_LEN - 1);
+    out->app_id[CLOUD_APP_ID_LEN - 1] = '\0';
+    memcpy(out->data, reply, reply_len);
+
+    cloud_message_t reply_msg;
+    cloud_msg_init(&reply_msg.header, MSG_TYPE_APP_CMD, MSG_SOURCE_INTERNAL);
+    reply_msg.header.flags |= MSG_FLAG_RESPONSE;
+    reply_msg.header.payload_len = (uint32_t)(offsetof(payload_app_cmd_t, data) + reply_len);
+    reply_msg.payload = buf;
+    cloud_client_send(&reply_msg, source);
+}
+
 int cloud_app_handle_message(const cloud_message_t *msg, msg_source_t source)
 {
     if (!handler.initialized)
@@ -587,8 +633,82 @@ int cloud_app_handle_message(const cloud_message_t *msg, msg_source_t source)
         return handle_app_list_response(msg, source);
 
     case MSG_TYPE_APP_AVAILABLE:
+    {
+        if (msg->payload && msg->header.payload_len >= sizeof(payload_app_metadata_t)) {
+            payload_app_metadata_t *meta = (payload_app_metadata_t *)msg->payload;
+            char version[APP_VERSION_MAX_LEN];
+            snprintf(version, sizeof(version), "%u.%u.%u",
+                    meta->version[0], meta->version[1], meta->version[2]);
+            app_manager_set_update_available(meta->app_id, version);
+        }
         LOG_INF("App available notification from %s", cloud_msg_source_str(source));
         return 0;
+    }
+
+    case MSG_TYPE_APP_CHECK:
+        return cloud_app_check_updates();
+
+    case MSG_TYPE_APP_START:
+        if (msg->payload && msg->header.payload_len >= CLOUD_APP_ID_LEN) {
+            char app_id[CLOUD_APP_ID_LEN + 1];
+            strncpy(app_id, (const char *)msg->payload, CLOUD_APP_ID_LEN);
+            app_id[CLOUD_APP_ID_LEN] = '\0';
+            return app_manager_start(app_id);
+        }
+        return -EINVAL;
+
+    case MSG_TYPE_APP_STOP:
+        if (msg->payload && msg->header.payload_len >= CLOUD_APP_ID_LEN) {
+            char app_id[CLOUD_APP_ID_LEN + 1];
+            strncpy(app_id, (const char *)msg->payload, CLOUD_APP_ID_LEN);
+            app_id[CLOUD_APP_ID_LEN] = '\0';
+            return app_manager_stop(app_id);
+        }
+        return -EINVAL;
+
+    case MSG_TYPE_APP_INSTALL:
+    {
+        /* Same app_id-triggers-download path apps.install.begin/end already use over BLE —
+         * reuse cloud_app_download() (this file) rather than duplicating install logic. */
+        if (!(msg->payload && msg->header.payload_len >= CLOUD_APP_ID_LEN)) {
+            return -EINVAL;
+        }
+        app_download_request_t req = {
+            .progress_cb = NULL, .complete_cb = NULL, .user_data = NULL,
+            .auto_install = true, .auto_start = false,
+        };
+        strncpy(req.app_id, (const char *)msg->payload, sizeof(req.app_id) - 1);
+        req.app_id[sizeof(req.app_id) - 1] = '\0';
+        return cloud_app_download(&req);
+    }
+
+    case MSG_TYPE_APP_UNINSTALL:
+        if (msg->payload && msg->header.payload_len >= CLOUD_APP_ID_LEN) {
+            char app_id[CLOUD_APP_ID_LEN + 1];
+            strncpy(app_id, (const char *)msg->payload, CLOUD_APP_ID_LEN);
+            app_id[CLOUD_APP_ID_LEN] = '\0';
+            return app_manager_uninstall(app_id);
+        }
+        return -EINVAL;
+
+    case MSG_TYPE_APP_CMD:
+    {
+        if (msg->header.flags & MSG_FLAG_RESPONSE) {
+            return 0; /* our own reply looped back — ignore, not a request */
+        }
+        if (!msg->payload || msg->header.payload_len < offsetof(payload_app_cmd_t, data)) {
+            return -EINVAL;
+        }
+        payload_app_cmd_t *cmd = (payload_app_cmd_t *)msg->payload;
+        size_t data_len = msg->header.payload_len - offsetof(payload_app_cmd_t, data);
+        char app_id[CLOUD_APP_ID_LEN];
+        strncpy(app_id, cmd->app_id, sizeof(app_id) - 1);
+        app_id[sizeof(app_id) - 1] = '\0';
+        static msg_source_t s_cmd_source; /* single AkiraHub connection — one in flight */
+        s_cmd_source = source;
+        return app_cmd_bridge_send(app_id, cmd->data, data_len,
+                                   send_app_cmd_reply, &s_cmd_source, K_SECONDS(3));
+    }
 
     default:
         return 0; /* Not handled */

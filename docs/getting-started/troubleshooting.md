@@ -1,3 +1,10 @@
+---
+layout: default
+title: Troubleshooting
+parent: Getting Started
+nav_order: 3
+---
+
 # Troubleshooting Guide
 
 Common issues and their solutions when working with AkiraOS.
@@ -258,8 +265,9 @@ ls -lh myapp.wasm
 
 # Current limit: ~1MB for HTTP uploads
 
-# Check upload endpoint
-curl -X POST -F "file=@myapp.wasm" http://192.168.x.x/upload -v
+# Check the app-install endpoint (raw body; /upload is firmware only)
+curl -X POST --data-binary @myapp.wasm \
+  "http://192.168.x.x/api/apps/install?name=myapp" -v
 ```
 
 ---
@@ -384,7 +392,7 @@ CONFIG_LOG_DEFAULT_LEVEL=4  # DEBUG
 CONFIG_LOG_MAX_LEVEL=4
 
 # Per-module logging
-CONFIG_AKIRA_LOG_LEVEL_DBG=y
+CONFIG_AKIRA_LOG_LEVEL=4   # 0=OFF 1=ERR 2=WRN 3=INF 4=DBG
 CONFIG_WAMR_LOG_LEVEL_DBG=y
 ```
 
@@ -453,10 +461,35 @@ log enable <module> 4         # Debug logging
 
 ---
 
+## SD Card Issues
+
+### "SD card not present" / `app scan sd` fails
+
+**Cause:** Card not detected at SPI level — not a filesystem problem.
+
+1. Ensure the card is **fully seated** in the slot.
+2. Format as **FAT32** — exFAT is not supported.
+3. Try a different card (some budget cards have poor SPI compatibility).
+
+See [SD Card Setup](../hardware/sd-card.md) for full formatting instructions and advanced diagnostics.
+
+### "Found 0 apps" on a card that has apps
+
+- Files must be in the `apps/` folder on the card root, not a subfolder.
+- Extension must be `.wasm` (lowercase).
+- Safely eject the card on the PC before removing it to flush write cache.
+
+---
+
 ## Still Stuck?
 
 - Check [SDK Troubleshooting](../development/sdk-troubleshooting.md) for app-level issues
 - Read [Best Practices](../development/best-practices.md) to avoid common pitfalls
+- [SD Card Setup](../hardware/sd-card.md) — full hardware reference for the SD slot
 - Check [GitHub Issues](https://github.com/ArturR0k3r/AkiraOS/issues)
 - Ask in [Discussions](https://github.com/ArturR0k3r/AkiraOS/discussions)
 - Review [Architecture Docs](../architecture)
+
+---
+
+*Last updated: 2026-09-14 (AkiraOS v1.6.7)*

@@ -23,6 +23,16 @@ LOG_MODULE_REGISTER(akira_settings_api, CONFIG_AKIRA_LOG_LEVEL);
 #include <wasm_export.h>
 #include "settings/settings.h"
 
+static inline uint8_t setting_filter(const char *key)
+{
+    /* Block all system/* keys — reserved for native firmware only */
+    if (strncmp(key, "system/", strlen("system/")) == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+
 /* Pointer-validation helper shared across API modules */
 static inline void *wasm_ptr_to_native(wasm_exec_env_t exec_env,
                                         uint32_t wasm_ptr, uint32_t len)
@@ -43,9 +53,10 @@ int akira_native_settings_get(wasm_exec_env_t exec_env,
                                const char *key,
                                uint32_t buf_ptr, uint32_t buf_len)
 {
-    AKIRA_CHECK_CAP_OR_RETURN(exec_env, AKIRA_CAP_SETTINGS, -EACCES);
+    AKIRA_CHECK_CAP_OR_RETURN(exec_env, AKIRA_CAP_SETTINGS, -EPERM);
 
     if (!key || key[0] == '\0' || buf_len == 0) return -EINVAL;
+    if (!setting_filter(key)) return -EACCES;
 
     char *buf = (char *)wasm_ptr_to_native(exec_env, buf_ptr, buf_len);
     if (!buf) return -EFAULT;
@@ -63,10 +74,11 @@ int akira_native_settings_get(wasm_exec_env_t exec_env,
 int akira_native_settings_set(wasm_exec_env_t exec_env,
                                const char *key, const char *value)
 {
-    AKIRA_CHECK_CAP_OR_RETURN(exec_env, AKIRA_CAP_SETTINGS, -EACCES);
+    AKIRA_CHECK_CAP_OR_RETURN(exec_env, AKIRA_CAP_SETTINGS, -EPERM);
 
     if (!key || key[0] == '\0') return -EINVAL;
     if (!value) return -EINVAL;
+    if (!setting_filter(key)) return -EACCES;
 
     return akira_settings_set(key, value, 0 /* not encrypted */);
 }
@@ -74,11 +86,28 @@ int akira_native_settings_set(wasm_exec_env_t exec_env,
 /* ── settings_delete ──────────────────────────────────────────────────── */
 int akira_native_settings_delete(wasm_exec_env_t exec_env, const char *key)
 {
-    AKIRA_CHECK_CAP_OR_RETURN(exec_env, AKIRA_CAP_SETTINGS, -EACCES);
+    AKIRA_CHECK_CAP_OR_RETURN(exec_env, AKIRA_CAP_SETTINGS, -EPERM);
 
     if (!key || key[0] == '\0') return -EINVAL;
+    if (!setting_filter(key)) return -EACCES;
 
     return akira_settings_delete(key);
 }
 
 #endif /* CONFIG_AKIRA_WASM_SETTINGS */
+
+/* ===== WASM exports =====
+ * Registered with WAMR by the native API registry (akira_native_registry.h).
+ * Import names and signatures are WASM ABI: see docs/api-stability-policy.md. */
+#if defined(CONFIG_AKIRA_WASM_RUNTIME) && defined(CONFIG_AKIRA_WASM_API) && (defined(CONFIG_AKIRA_WASM_SETTINGS))
+#include <akira_native_registry.h>
+
+/* settings.*: persistent NVS key-value store */
+static const NativeSymbol akira_settings_natives[] = {
+    {"settings_get", (void *)akira_native_settings_get, "($ii)i", NULL},
+    {"settings_set", (void *)akira_native_settings_set, "($$)i", NULL},
+    {"settings_delete", (void *)akira_native_settings_delete, "($)i", NULL},
+};
+
+AKIRA_NATIVE_API_DEFINE(akira_settings_api, "env", akira_settings_natives);
+#endif

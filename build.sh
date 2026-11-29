@@ -13,12 +13,15 @@
 #   -r all          Flash both bootloader and application
 #   -e              Erase flash before flashing
 #   -s              Generate SBOM (Software Bill of Materials)
+#   -k <key.pem>    Sign firmware with this product key; MCUboot (-bl) verifies it
+#                   and refuses downgrades (see docs/development/signing-and-release.md)
+#   --release       Release build (akira-release snippet): fail on dev settings
 #   -c              Clean build artifacts
 #   --full-clean    Reset to pristine state (remove all build dirs)
 #   -h, --help      Show this help message
 #
 # Boards:
-#   Automatically discovered from boards/*.conf metadata.
+#   Automatically discovered from snippets/akira-board/boards/*.conf metadata.
 #   Each .conf file declares: BOARD_ZEPHYR, BOARD_CHIP, BOARD_DESC (and optionally BOARD_ALIAS).
 #   Run ./build.sh -h to see all available boards.
 #
@@ -45,8 +48,20 @@ ERASE_FLASH=false
 GENERATE_SBOM=false
 CLEAN_BUILD=false
 FULL_CLEAN=false
+ENABLE_PLATFORM=false
+SIGN_KEY=""               # product firmware signing key (PEM), -k
+RELEASE_BUILD=false       # --release
 PORT=""
 BAUD="921600"
+
+# Version (read from VERSION file)
+_ver_file="$SCRIPT_DIR/VERSION"
+AKIRA_VERSION="$(
+    major=$(grep 'VERSION_MAJOR' "$_ver_file" | sed 's/.*= *//')
+    minor=$(grep 'VERSION_MINOR' "$_ver_file" | sed 's/.*= *//')
+    patch=$(grep 'PATCHLEVEL'    "$_ver_file" | sed 's/.*= *//')
+    echo "${major}.${minor}.${patch}"
+)"
 
 # Colors
 RED=$'\033[0;31m'
@@ -58,16 +73,17 @@ BOLD=$'\033[1m'
 NC=$'\033[0m'
 
 # =============================================================================
-# Board Discovery (auto-loaded from boards/*.conf metadata)
+# Board Discovery (auto-loaded from snippets/akira-board/boards/*.conf metadata)
 # =============================================================================
 declare -A BOARD_MAP=()
 declare -A BOARD_CHIP=()
 declare -A BOARD_DESC=()
 declare -A BOARD_ALIASES=()  # primary_id -> space-separated short aliases
+declare -A BOARD_ID=()       # board id or alias -> primary id (conf file name)
 declare -a BOARD_PRIMARY=()  # ordered list of primary board IDs for display
 
 load_boards() {
-    local boards_dir="$SCRIPT_DIR/boards"
+    local boards_dir="$SCRIPT_DIR/snippets/akira-board/boards"
     local conf board_id zephyr chip desc aliases
     for conf in "$boards_dir"/*.conf; do
         [[ -f "$conf" ]] || continue
@@ -80,6 +96,7 @@ load_boards() {
         BOARD_MAP["$board_id"]="$zephyr"
         BOARD_CHIP["$board_id"]="$chip"
         BOARD_DESC["$board_id"]="${desc:-$board_id}"
+        BOARD_ID["$board_id"]="$board_id"
         BOARD_PRIMARY+=("$board_id")
         if [[ -n "$aliases" ]]; then
             BOARD_ALIASES["$board_id"]="$aliases"
@@ -87,6 +104,7 @@ load_boards() {
                 BOARD_MAP["$alias"]="$zephyr"
                 BOARD_CHIP["$alias"]="$chip"
                 BOARD_DESC["$alias"]="${desc:-$board_id}"
+                BOARD_ID["$alias"]="$board_id"
             done
         fi
     done
@@ -105,14 +123,14 @@ print_step()    { echo -e "${CYAN}${BOLD}==> $1${NC}"; }
 
 show_banner() {
     echo -e "${CYAN}"
-    cat << 'EOF'
+    cat << EOF
      _    _    _           ___  ____  
     / \  | | _(_)_ __ __ _/ _ \/ ___| 
-   / _ \ | |/ / | '__/ _` | | | \___ \ 
+   / _ \ | |/ / | '__/ _\` | | | \___ \ 
   / ___ \|   <| | | | (_| | |_| |___) |
  /_/   \_\_|\_\_|_|  \__,_|\___/|____/ 
                                        
-         Unified Build System v1.4.x
+         Unified Build System v${AKIRA_VERSION}
 EOF
     echo -e "${NC}"
 }
@@ -132,8 +150,13 @@ ${BOLD}OPTIONS:${NC}
     -r all          Flash both bootloader and application
     -e              Erase flash before flashing
     -s              Generate SBOM (Software Bill of Materials)
+    -k <key.pem>    Sign firmware with this product key; with -bl, MCUboot is
+                    built to verify it and to refuse downgrades
+    --release       Release build (akira-release snippet): fail on
+                    development-only security settings
     -c              Clean build artifacts for selected board
     --full-clean    Reset to pristine state (remove ALL build dirs)
+    --platform      Enable AkiraPlatform enterprise features
     -p <port>       Serial port for flashing (default: auto-detect)
     --baud <rate>   Baud rate for flashing (default: 921600)
     -h, --help      Show this help message
@@ -174,7 +197,7 @@ ${BOLD}EXAMPLES:${NC}
         Remove all build directories
 
 ${BOLD}FLASH ADDRESSES (ESP32):${NC}
-    MCUboot:     0x1000
+    MCUboot:     0x0 (0x1000 on the classic ESP32)
     Application: 0x20000
 
 EOF
@@ -251,8 +274,68 @@ clean_build() {
     fi
 }
 
+# Print the MCUboot -D options that make the bootloader verify images signed
+# with key $1 (BOOT_SIGNATURE_TYPE_* + BOOT_SIGNATURE_KEY_FILE).
+mcuboot_signature_options() {
+    local key="$1"
+    local text
+    if ! text="$(openssl pkey -in "$key" -noout -text 2>/dev/null)"; then
+        print_error "Cannot read signing key $key (needs openssl)" >&2
+        return 1
+    fi
+    if grep -q "ED25519" <<<"$text"; then
+        echo "-DCONFIG_BOOT_SIGNATURE_TYPE_ED25519=y"
+    elif grep -q "prime256v1" <<<"$text"; then
+        echo "-DCONFIG_BOOT_SIGNATURE_TYPE_ECDSA_P256=y"
+    elif grep -qE "^(RSA )?Private-Key: \((2048|3072) bit" <<<"$text"; then
+        local bits
+        bits="$(grep -oE "\((2048|3072) bit" <<<"$text" | grep -oE "[0-9]+")"
+        echo "-DCONFIG_BOOT_SIGNATURE_TYPE_RSA=y -DCONFIG_BOOT_SIGNATURE_TYPE_RSA_LEN=$bits"
+    else
+        print_error "Unsupported signing key type in $key (use ecdsa-p256, ed25519 or rsa-2048/3072)" >&2
+        return 1
+    fi
+    echo "-DCONFIG_BOOT_SIGNATURE_KEY_FILE=\"$key\""
+}
+
+# Check the built MCUboot enforces signed, non-downgrading updates. Fatal for
+# --release builds, a warning otherwise.
+check_mcuboot_secure_update() {
+    local cfg="$1/zephyr/.config"
+    local problems=()
+    [[ -f "$cfg" ]] || return 0
+    if grep -q "^CONFIG_BOOT_SIGNATURE_TYPE_NONE=y" "$cfg"; then
+        problems+=("MCUboot checks only a hash, no signature (BOOT_SIGNATURE_TYPE_NONE) - build with -k <key.pem>")
+    fi
+    local key
+    key="$(sed -n 's/^CONFIG_BOOT_SIGNATURE_KEY_FILE="\(.*\)"$/\1/p' "$cfg")"
+    if [[ "$(basename "$key")" =~ ^root-(rsa-2048|rsa-3072|ec-p256|ec-p384|ed25519)(-pkcs8)?\.pem$ ]]; then
+        problems+=("MCUboot trusts its public development key ($(basename "$key"))")
+    fi
+    if ! grep -q "^CONFIG_MCUBOOT_DOWNGRADE_PREVENTION=y" "$cfg"; then
+        problems+=("MCUboot downgrade prevention is off")
+    fi
+    if [[ ${#problems[@]} -eq 0 ]]; then
+        print_success "MCUboot verifies signed images and refuses downgrades"
+        return 0
+    fi
+    local p
+    for p in "${problems[@]}"; do
+        if [[ "$RELEASE_BUILD" == true ]]; then
+            print_error "$p"
+        else
+            print_warning "$p"
+        fi
+    done
+    if [[ "$RELEASE_BUILD" == true ]]; then
+        print_error "Release build blocked: the bootloader does not enforce secure updates"
+        exit 1
+    fi
+}
+
 build_mcuboot() {
     local zephyr_board="${BOARD_MAP[$BOARD]}"
+    local board_id="${BOARD_ID[$BOARD]:-$BOARD}"
     local build_dir=$(get_mcuboot_build_dir)
 
     print_step "Building MCUboot bootloader..."
@@ -264,18 +347,77 @@ build_mcuboot() {
     # EXTRA_DTC_OVERLAY_FILE mirrors what sysbuild does automatically — it
     # ensures MCUboot's compiled-in partition layout matches the app's layout.
     local extra_cmake="-DBOARD_ROOT=$SCRIPT_DIR -DDTS_ROOT=$SCRIPT_DIR"
-    local board_overlay="$SCRIPT_DIR/boards/${BOARD}.overlay"
-    if [[ -f "$board_overlay" ]]; then
+    # Prefer a board-specific MCUboot overlay (boards/<id>.mcuboot.overlay) when
+    # present; otherwise fall back to the board's AkiraOS overlay in the
+    # akira-board snippet, which defines the partition layout the app uses.
+    local mcuboot_overlay="$SCRIPT_DIR/boards/${board_id}.mcuboot.overlay"
+    local board_overlay="$SCRIPT_DIR/snippets/akira-board/boards/${board_id}.overlay"
+    if [[ -f "$mcuboot_overlay" ]]; then
+        extra_cmake+=" -DEXTRA_DTC_OVERLAY_FILE=$mcuboot_overlay"
+        print_info "MCUboot overlay: $mcuboot_overlay"
+    elif [[ -f "$board_overlay" ]]; then
         extra_cmake+=" -DEXTRA_DTC_OVERLAY_FILE=$board_overlay"
         print_info "MCUboot overlay: $board_overlay"
+    else
+        print_warning "No MCUboot or board overlay for ${board_id}: MCUboot uses the board's default partitions"
+    fi
+
+    # MCUboot Kconfig overrides live in AkiraOS/boards/ so the mcuboot repo
+    # stays at its upstream manifest-rev without local commits.
+    local mcuboot_confs=()
+    # Espressif SoCs default MCUboot to overwrite-only, which leaves nothing to
+    # roll back to after a bad OTA image. Swap instead, matching the app build.
+    # Xtensa parts only: the RISC-V parts (C3/C6/H2) have no IRAM headroom in
+    # the bootloader and swap mode is not yet validated there.
+    case "${BOARD_CHIP[$BOARD]}" in
+        esp32|esp32s2|esp32s3)
+            mcuboot_confs+=("$SCRIPT_DIR/boards/mcuboot-swap-move.conf") ;;
+    esac
+    # Board-specific overrides (boards/<board>.mcuboot.conf) win over the above.
+    local mcuboot_conf="$SCRIPT_DIR/boards/${board_id}.mcuboot.conf"
+    if [[ -f "$mcuboot_conf" ]]; then
+        mcuboot_confs+=("$mcuboot_conf")
+    fi
+    # With a product key, verify signatures and refuse downgrades. Applied after
+    # the board overrides so a board file cannot weaken it.
+    if [[ -n "$SIGN_KEY" ]]; then
+        local sig_opts
+        sig_opts="$(mcuboot_signature_options "$SIGN_KEY")" || exit 1
+        extra_cmake+=" $(echo $sig_opts)"
+        mcuboot_confs+=("$SCRIPT_DIR/boards/mcuboot-secure-update.conf")
+        print_info "MCUboot signing key: $SIGN_KEY"
+    fi
+    if [[ ${#mcuboot_confs[@]} -gt 0 ]]; then
+        local conf_list
+        conf_list="$(IFS=';'; echo "${mcuboot_confs[*]}")"
+        extra_cmake+=" -DEXTRA_CONF_FILE=$conf_list"
+        print_info "MCUboot conf: $conf_list"
+    fi
+
+    # ESP32-C6 and ESP32-H2 MCUboot images need AkiraOS's patched linker scripts
+    # (IRAM overflow on C6, RISC-V RVC relocation errors on H2). Zephyr gives a
+    # custom linker script precedence over the SoC script, so point at the patched
+    # copy directly; the Zephyr tree is never modified.
+    local mcuboot_ld=""
+    case "$zephyr_board" in
+        *esp32c6*) mcuboot_ld="$SCRIPT_DIR/zephyr/soc/espressif/esp32c6/mcuboot.ld" ;;
+        *esp32h2*) mcuboot_ld="$SCRIPT_DIR/zephyr/soc/espressif/esp32h2/mcuboot.ld" ;;
+    esac
+    if [[ -n "$mcuboot_ld" && -f "$mcuboot_ld" ]]; then
+        extra_cmake+=" -DCONFIG_HAVE_CUSTOM_LINKER_SCRIPT=y -DCONFIG_CUSTOM_LINKER_SCRIPT=\"$mcuboot_ld\""
+        print_info "MCUboot linker script: $mcuboot_ld"
     fi
 
     cd "$WORKSPACE_ROOT"
 
-    if west build --pristine -b "$zephyr_board" bootloader/mcuboot/boot/zephyr -d "$build_dir" \
-        -- $extra_cmake; then
+    local build_rc=0
+    west build --pristine -b "$zephyr_board" bootloader/mcuboot/boot/zephyr -d "$build_dir" \
+        -- $extra_cmake || build_rc=$?
+
+    if [[ $build_rc -eq 0 ]]; then
         print_success "MCUboot build complete!"
         print_info "Binary: $build_dir/zephyr/zephyr.bin"
+        check_mcuboot_secure_update "$build_dir"
     else
         print_error "MCUboot build failed!"
         exit 1
@@ -293,7 +435,39 @@ build_application() {
     cd "$WORKSPACE_ROOT"
     unset ZEPHYR_BASE
     
-    if west build --pristine -b "$zephyr_board" AkiraOS -d "$build_dir" -- -DMODULE_EXT_ROOT="$WORKSPACE_ROOT/AkiraOS"; then
+    # Build with optional AkiraPlatform modules
+    local extra_cmake=""
+    if [[ "$ENABLE_PLATFORM" == true ]]; then
+        # Look for akira-platform in workspace (post-west-update) or parent dir
+        local platform_path=""
+        if [[ -d "$WORKSPACE_ROOT/akira-platform" ]]; then
+            platform_path="$WORKSPACE_ROOT/akira-platform"
+        elif [[ -d "$WORKSPACE_ROOT/../AkiraPlatform" ]]; then
+            platform_path="$WORKSPACE_ROOT/../AkiraPlatform"
+        else
+            print_error "AkiraPlatform not found!"
+            print_info "Either run: west update"
+            print_info "Or ensure akira-platform exists in parent directory"
+            exit 1
+        fi
+        extra_cmake+=" -DEXTRA_ZEPHYR_MODULES=$platform_path"
+        print_info "AkiraPlatform enabled: $platform_path"
+    fi
+
+    # Sign with the product key (overrides any board's development key). The key
+    # option depends on !MCUBOOT_GENERATE_UNSIGNED_IMAGE, which Espressif SoCs
+    # turn on by default, so turn it off too.
+    if [[ -n "$SIGN_KEY" && "$BOARD" != "native_sim" ]]; then
+        extra_cmake+=" -DCONFIG_MCUBOOT_GENERATE_UNSIGNED_IMAGE=n"
+        extra_cmake+=" -DCONFIG_MCUBOOT_SIGNATURE_KEY_FILE=\"$SIGN_KEY\""
+        print_info "Signing key: $SIGN_KEY"
+    fi
+    if [[ "$RELEASE_BUILD" == true ]]; then
+        extra_cmake+=" -DSNIPPET=akira-release"
+        print_info "Release build (akira-release snippet): development-only settings are errors"
+    fi
+
+    if west build --pristine -b "$zephyr_board" AkiraOS -d "$build_dir" -- $extra_cmake; then
         print_success "AkiraOS build complete!"
         print_info "Binary: $build_dir/zephyr/zephyr.bin"
         
@@ -354,6 +528,8 @@ get_esptool_chip() {
         esp32s3) echo "esp32s3" ;;
         esp32)   echo "esp32" ;;
         esp32c3) echo "esp32c3" ;;
+        esp32c6) echo "esp32c6" ;;
+        esp32h2) echo "esp32h2" ;;
         *)       echo "" ;;
     esac
 }
@@ -459,12 +635,64 @@ flash_stm32() {
         local hex1="$1" hex2="$2" out="$3"
         python3 - "$hex1" "$hex2" "$out" << 'PYEOF'
 import sys
-lines1 = open(sys.argv[1]).read().strip().splitlines()
-lines2 = open(sys.argv[2]).read().strip().splitlines()
-# Strip EOF record from first file; keep EOF only at the very end
-lines1 = [l for l in lines1 if l.strip() != ':00000001FF']
-with open(sys.argv[3], 'w') as f:
-    f.write('\n'.join(lines1 + lines2) + '\n')
+
+def checksum(byte_vals):
+    return (256 - (sum(byte_vals) & 0xFF)) & 0xFF
+
+def parse_hex(filename):
+    """Parse Intel HEX file into a list of (abs_address, bytes) chunks."""
+    chunks = []
+    ela = 0
+    with open(filename) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line[0] != ':':
+                continue
+            byte_count = int(line[1:3], 16)
+            addr16     = int(line[3:7], 16)
+            rec_type   = int(line[7:9], 16)
+            data       = bytes.fromhex(line[9:9 + byte_count * 2])
+            if rec_type == 0:   # Data
+                chunks.append((ela | addr16, data))
+            elif rec_type == 1:  # EOF
+                break
+            elif rec_type == 2:  # Extended Segment Address
+                ela = ((data[0] << 8) | data[1]) << 4
+            elif rec_type == 4:  # Extended Linear Address
+                ela = ((data[0] << 8) | data[1]) << 16
+    return chunks
+
+def write_hex(chunks, filename):
+    """Write chunks sorted by address as a clean Intel HEX file."""
+    chunks.sort(key=lambda c: c[0])
+    current_ela = None
+    lines = []
+    for abs_addr, data in chunks:
+        offset = 0
+        while offset < len(data):
+            row_addr = abs_addr + offset
+            ela      = row_addr >> 16
+            low      = row_addr & 0xFFFF
+            if ela != current_ela:
+                ela_hi, ela_lo = (ela >> 8) & 0xFF, ela & 0xFF
+                cs = checksum([0x02, 0x00, 0x00, 0x04, ela_hi, ela_lo])
+                lines.append(f':02000004{ela_hi:02X}{ela_lo:02X}{cs:02X}')
+                current_ela = ela
+            row     = data[offset:offset + 16]
+            n       = len(row)
+            addr_hi = (low >> 8) & 0xFF
+            addr_lo = low & 0xFF
+            cs = checksum([n, addr_hi, addr_lo, 0x00] + list(row))
+            lines.append(f':{n:02X}{addr_hi:02X}{addr_lo:02X}00'
+                         + ''.join(f'{b:02X}' for b in row)
+                         + f'{cs:02X}')
+            offset += 16
+    lines.append(':00000001FF')
+    with open(filename, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+
+chunks = parse_hex(sys.argv[1]) + parse_hex(sys.argv[2])
+write_hex(chunks, sys.argv[3])
 PYEOF
     }
 
@@ -522,49 +750,133 @@ flash_board() {
         nrf*)
             flash_nordic
             ;;
-        stm32)
+        stm32*)
             flash_stm32
+            ;;
+        rp2040|rp2350)
+            # The RP2 boot ROM enumerates as USB mass storage; Zephyr emits a
+            # UF2 that is flashed by copying it onto that drive.
+            local uf2="$(get_build_dir)/zephyr/zephyr.uf2"
+            print_error "Automatic flashing is not supported for $chip."
+            echo ""
+            print_info "Hold BOOTSEL while plugging the board in, then copy the UF2:"
+            if [[ -f "$uf2" ]]; then
+                echo "    cp $uf2 /media/\$USER/RPI-RP2/"
+            else
+                echo "    cp <build-dir>/zephyr/zephyr.uf2 /media/\$USER/RPI-RP2/"
+                print_warning "UF2 not found at $uf2 - build first."
+            fi
+            echo ""
+            print_info "Or with a debug probe: picotool load -x <build-dir>/zephyr/zephyr.elf"
+            exit 1
             ;;
         native)
             print_warning "Cannot flash native_sim - use run instead"
             ;;
         *)
             print_error "Flashing not supported for chip: $chip"
+            print_info "Build the image, then flash it with your vendor tool."
             exit 1
             ;;
     esac
 }
 
 # =============================================================================
-# SBOM Generation
+# SBOM Generation (CycloneDX 1.4 — EU CRA 2027 compliance)
 # =============================================================================
 generate_sbom() {
     local build_dir=$(get_build_dir)
-    local sbom_file="$build_dir/sbom.json"
-    
-    print_step "Generating Software Bill of Materials..."
-    
-    # Use west to generate SBOM if available
-    if west blobs --help &> /dev/null; then
-        # Basic SBOM from build info
-        cat > "$sbom_file" << EOF
+    local sbom_file="$build_dir/sbom.cdx.json"
+    local serial_uuid
+    serial_uuid="urn:uuid:$(cat /proc/sys/kernel/random/uuid 2>/dev/null || python3 -c 'import uuid; print(uuid.uuid4())')"
+    local timestamp
+    timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+    print_step "Generating CycloneDX 1.4 SBOM..."
+
+    # Resolve west-managed module versions from west.yml when possible
+    local zephyr_ver="4.3.0"
+    local wamr_ver="2.3.0"
+    local mcuboot_ver="2.1.0"
+    local mbedtls_ver="3.5.2"
+    if command -v west &>/dev/null && west topdir &>/dev/null; then
+        zephyr_ver=$(west list zephyr -f "{version}" 2>/dev/null | tr -d 'v' || echo "$zephyr_ver")
+        wamr_ver=$(west list wasm-micro-runtime -f "{version}" 2>/dev/null | tr -d 'v' || echo "$wamr_ver")
+        mcuboot_ver=$(west list mcuboot -f "{version}" 2>/dev/null | tr -d 'v' || echo "$mcuboot_ver")
+    fi
+
+    mkdir -p "$build_dir"
+    cat > "$sbom_file" << EOF
 {
-    "name": "AkiraOS",
-    "version": "1.4.x",
-    "board": "$BOARD",
-    "zephyr_board": "${BOARD_MAP[$BOARD]}",
-    "build_date": "$(date -Iseconds)",
-    "components": [
-        {"name": "Zephyr RTOS", "version": "4.3.0"},
-        {"name": "WASM Micro Runtime", "version": "2.3.0"},
-        {"name": "MCUboot", "version": "2.0.0"}
-    ]
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.4",
+  "serialNumber": "${serial_uuid}",
+  "version": 1,
+  "metadata": {
+    "timestamp": "${timestamp}",
+    "tools": [
+      {
+        "vendor": "PenEngineering S.R.L",
+        "name": "AkiraOS build.sh",
+        "version": "${AKIRA_VERSION}"
+      }
+    ],
+    "component": {
+      "type": "firmware",
+      "name": "AkiraOS",
+      "version": "${AKIRA_VERSION}",
+      "purl": "pkg:generic/penengineering/akiraos@${AKIRA_VERSION}",
+      "properties": [
+        { "name": "akiraos:board", "value": "${BOARD}" },
+        { "name": "akiraos:zephyr_board", "value": "${BOARD_MAP[$BOARD]:-$BOARD}" }
+      ],
+      "licenses": [
+        { "license": { "id": "Apache-2.0" } }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "name": "zephyr",
+      "version": "${zephyr_ver}",
+      "purl": "pkg:github/zephyrproject-rtos/zephyr@v${zephyr_ver}",
+      "licenses": [{ "license": { "id": "Apache-2.0" } }]
+    },
+    {
+      "type": "library",
+      "name": "wasm-micro-runtime",
+      "version": "${wamr_ver}",
+      "purl": "pkg:github/bytecodealliance/wasm-micro-runtime@WAMR-${wamr_ver}",
+      "licenses": [{ "license": { "id": "Apache-2.0" } }]
+    },
+    {
+      "type": "library",
+      "name": "mcuboot",
+      "version": "${mcuboot_ver}",
+      "purl": "pkg:github/mcu-tools/mcuboot@v${mcuboot_ver}",
+      "licenses": [{ "license": { "id": "Apache-2.0" } }]
+    },
+    {
+      "type": "library",
+      "name": "mbedtls",
+      "version": "${mbedtls_ver}",
+      "purl": "pkg:github/Mbed-TLS/mbedtls@v${mbedtls_ver}",
+      "licenses": [{ "license": { "id": "Apache-2.0" } }]
+    },
+    {
+      "type": "library",
+      "name": "picolibc",
+      "version": "bundled",
+      "purl": "pkg:generic/zephyrproject-rtos/picolibc",
+      "licenses": [{ "license": { "id": "BSD-3-Clause" } }]
+    }
+  ],
+  "vulnerabilities": []
 }
 EOF
-        print_success "SBOM generated: $sbom_file"
-    else
-        print_warning "SBOM generation requires west blobs support"
-    fi
+    print_success "SBOM (CycloneDX 1.4) generated: $sbom_file"
+    echo "  Scan for CVEs: grype sbom:${sbom_file}"
 }
 
 # =============================================================================
@@ -610,6 +922,22 @@ parse_args() {
                 CLEAN_BUILD=true
                 shift
                 ;;
+            --platform)
+                ENABLE_PLATFORM=true
+                shift
+                ;;
+            -k)
+                if [[ ! -f "$2" ]]; then
+                    print_error "Signing key not found: $2"
+                    exit 1
+                fi
+                SIGN_KEY="$(realpath "$2")"
+                shift 2
+                ;;
+            --release)
+                RELEASE_BUILD=true
+                shift
+                ;;
             -p)
                 PORT="$2"
                 shift 2
@@ -650,6 +978,7 @@ main() {
     echo "  Flash:       ${FLASH_TARGET:-no}"
     echo "  Erase:       $ERASE_FLASH"
     echo "  SBOM:        $GENERATE_SBOM"
+    echo "  Platform:    $ENABLE_PLATFORM"
     echo "  Clean:       $CLEAN_BUILD"
     echo ""
     

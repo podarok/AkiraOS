@@ -12,6 +12,8 @@
  * - Auto-restart with configurable retries
  * - Persistent registry in LittleFS
  * - Optional manifest with defaults
+ * @stability stable
+ * @since 1.4
  */
 
 #ifndef AKIRA_APP_MANAGER_H
@@ -20,6 +22,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include "runtime/manifest_parser.h"
+#include <lib/mem_helper.h> /* akira_free_buffer() for app_manager_list_alloc() */
 
 #ifdef __cplusplus
 extern "C"
@@ -55,9 +59,9 @@ extern "C"
 #define CONFIG_AKIRA_APP_RESTART_DELAY_MS 1000
 #endif
 
-#define APP_NAME_MAX_LEN 32
-#define APP_VERSION_MAX_LEN 16
-#define APP_PATH_MAX_LEN 64
+#define APP_NAME_MAX_LEN CONFIG_AKIRA_APP_NAME_MAX_LEN
+#define APP_VERSION_MAX_LEN CONFIG_AKIRA_APP_VERSION_MAX_LEN
+#define APP_PATH_MAX_LEN CONFIG_AKIRA_APP_PATH_MAX_LEN
 
     /**
      * @brief App state machine
@@ -94,6 +98,8 @@ extern "C"
 
     /**
      * @brief App permissions (bitmask)
+     * @deprecated Never enforced. Capabilities are the 64-bit AKIRA_CAP_*
+     *             mask in runtime/security.h.
      */
     typedef enum
     {
@@ -131,6 +137,8 @@ extern "C"
         uint16_t heap_kb;
         uint16_t stack_kb;
         app_restart_config_t restart;
+        /** @deprecated Always 0 since 1.6.5. The runtime grants the 64-bit
+         *  mask parsed by manifest_parser.c; see akira_runtime_get_cap_mask(). */
         uint16_t permissions;
     } app_manifest_t;
 
@@ -147,6 +155,8 @@ extern "C"
         uint32_t size;
         uint16_t heap_kb;
         uint16_t stack_kb;
+        /** @deprecated Always 0. Kept so the on-flash registry layout
+         *  (REGISTRY_VERSION 1) stays compatible; use app_info_t.cap_mask. */
         uint16_t permissions;
         app_restart_config_t restart;
         uint8_t crash_count;
@@ -154,6 +164,8 @@ extern "C"
         uint32_t install_time; /* Unix timestamp */
         uint32_t last_start_time;
         bool is_preloaded; /* Firmware-embedded, cannot uninstall */
+        bool has_update;
+        char available_version[APP_VERSION_MAX_LEN];
     } app_entry_t;
 
     /**
@@ -170,6 +182,10 @@ extern "C"
         uint16_t stack_kb;
         uint8_t crash_count;
         bool auto_restart;
+        bool has_update;
+        char available_version[APP_VERSION_MAX_LEN];
+        char commands_json[MANIFEST_COMMANDS_JSON_MAX_LEN]; /**< raw "commands" array from manifest */
+        uint64_t cap_mask; /**< Granted AKIRA_CAP_* mask while loaded, 0 otherwise */
     } app_info_t;
 
     /**
@@ -300,6 +316,25 @@ extern "C"
      */
     int app_manager_list(app_info_t *out_list, int max_count);
 
+    /** Entries app_manager_list() can return: installed apps plus SD-XIP apps. */
+#if defined(CONFIG_AKIRA_SD_XIP)
+#define APP_MANAGER_LIST_CAPACITY (CONFIG_AKIRA_APP_MAX_INSTALLED + CONFIG_AKIRA_APP_MAX_RUNNING)
+#else
+#define APP_MANAGER_LIST_CAPACITY CONFIG_AKIRA_APP_MAX_INSTALLED
+#endif
+
+    /**
+     * @brief List all apps into a heap buffer
+     *
+     * app_info_t is about 600 bytes (it carries the manifest commands JSON),
+     * so a full listing is larger than most thread stacks. Use this instead of
+     * a stack array. The buffer prefers PSRAM; free it with akira_free_buffer().
+     *
+     * @param out_count Number of entries on success, negative errno on failure
+     * @return Buffer of APP_MANAGER_LIST_CAPACITY entries, or NULL on failure
+     */
+    app_info_t *app_manager_list_alloc(int *out_count);
+
     /**
      * @brief Get app info by name
      *
@@ -316,6 +351,12 @@ extern "C"
      * @return App state, or APP_STATE_NEW if not found
      */
     app_state_t app_manager_get_state(const char *name);
+
+    /**
+     * @brief Record that a newer version of an installed app is available.
+     * No-op (returns -ENOENT) if @p name isn't installed.
+     */
+    int app_manager_set_update_available(const char *name, const char *version);
 
     /**
      * @brief Get count of installed apps
@@ -434,6 +475,23 @@ extern "C"
      * @return Source name (e.g., "HTTP")
      */
     const char *app_source_to_str(app_source_t source);
+
+    /**
+     * @brief Install an .akpkg archive from an in-memory buffer.
+     *
+     * Decompresses the gzip-wrapped tar archive, extracts app.wasm and
+     * manifest.json, installs the app, and persists the manifest so that
+     * app_manager_start() can forward it to the WASM runtime.
+     *
+     * @param name    App name override (NULL or empty to use manifest "name").
+     * @param pkg     .akpkg data in memory.
+     * @param pkg_len Length of @p pkg in bytes.
+     * @param source  Installation source (e.g., APP_SOURCE_HTTP).
+     * @return App ID (>= 1) on success, negative errno on error.
+     */
+    int app_manager_install_akpkg(char *name, size_t name_size,
+                                  const uint8_t *pkg, size_t pkg_len,
+                                  app_source_t source);
 
 #ifdef __cplusplus
 }

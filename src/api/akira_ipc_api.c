@@ -16,6 +16,7 @@ LOG_MODULE_REGISTER(akira_ipc_api, CONFIG_AKIRA_LOG_LEVEL);
  */
 
 #include "akira_ipc_api.h"
+#include "akira_wasm_mem.h"
 #include <runtime/security.h>
 #include <runtime/akira_ipc.h>
 #include <zephyr/kernel.h>
@@ -92,12 +93,7 @@ int akira_native_msg_publish(wasm_exec_env_t exec_env,
         return -EMSGSIZE;
     }
 
-    wasm_module_inst_t module_inst = wasm_runtime_get_module_inst(exec_env);
-    if (!module_inst) {
-        return -EINVAL;
-    }
-
-    const void *ptr = wasm_runtime_addr_app_to_native(module_inst, data_ptr);
+    const void *ptr = akira_wasm_ptr_to_native(exec_env, data_ptr, len);
     if (!ptr) {
         return -EFAULT;
     }
@@ -116,12 +112,7 @@ int akira_native_msg_recv(wasm_exec_env_t exec_env,
         return -EINVAL;
     }
 
-    wasm_module_inst_t module_inst = wasm_runtime_get_module_inst(exec_env);
-    if (!module_inst) {
-        return -EINVAL;
-    }
-
-    void *ptr = wasm_runtime_addr_app_to_native(module_inst, buf_ptr);
+    void *ptr = akira_wasm_ptr_to_native(exec_env, buf_ptr, buf_len);
     if (!ptr) {
         return -EFAULT;
     }
@@ -160,3 +151,21 @@ int akira_native_msg_pending(wasm_exec_env_t exec_env, const char *topic)
 
     return akira_ipc_pending(topic, caller);
 }
+
+/* ===== WASM exports =====
+ * Registered with WAMR by the native API registry (akira_native_registry.h).
+ * Import names and signatures are WASM ABI: see docs/api-stability-policy.md. */
+#if defined(CONFIG_AKIRA_WASM_RUNTIME) && defined(CONFIG_AKIRA_WASM_API) && (defined(CONFIG_AKIRA_WASM_IPC))
+#include <akira_native_registry.h>
+
+static const NativeSymbol akira_ipc_natives[] = {
+    {"msg_subscribe", (void *)akira_native_msg_subscribe, "($)i", NULL},
+    {"msg_unsubscribe", (void *)akira_native_msg_unsubscribe, "($)i", NULL},
+    {"msg_publish", (void *)akira_native_msg_publish, "($ii)i", NULL},
+    {"msg_recv", (void *)akira_native_msg_recv, "($iii)i", NULL},
+    {"msg_try_recv", (void *)akira_native_msg_try_recv, "($ii)i", NULL},
+    {"msg_pending", (void *)akira_native_msg_pending, "($)i", NULL},
+};
+
+AKIRA_NATIVE_API_DEFINE(akira_ipc_api, "env", akira_ipc_natives);
+#endif

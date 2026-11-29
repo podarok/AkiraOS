@@ -9,9 +9,16 @@
 #include "akira_runtime.h"
 #include <lib/mem_helper.h>
 #include <lib/simple_json.h>
+#include <lib/akpkg.h>
+#include "../security/app_signing.h"
 #include "../storage/fs_manager.h"
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include "../../akira.h"
+#include "../../akira_platform_stubs.h"
+#include <akira_hooks.h>
+#include "../akira_abi_check.h"
+#include "../manifest_parser.h"
 #include <zephyr/fs/fs.h>
 #include <zephyr/sys/crc.h>
 #include <string.h>
@@ -267,6 +274,20 @@ void app_manager_shutdown(void)
 
 /* ===== Installation ===== */
 
+/* Reject an app whose manifest asks for an incompatible WASM ABI or a newer
+ * AkiraOS than this firmware, before it is written to flash or replaces an
+ * installed app. The manifest embedded in the binary is authoritative; a JSON
+ * manifest (sidecar or package) is checked only when the binary has none. */
+static int abi_gate(const void *binary, size_t size, const char *json, size_t json_len)
+{
+    akira_manifest_t m;
+
+    if (manifest_parse_with_fallback((const uint8_t *)binary, size, json, json_len, &m) != 0) {
+        return 0; /* No manifest to check. */
+    }
+    return akira_abi_check_default(&m);
+}
+
 int app_manager_install(const char *name, const void *binary, size_t size,
                         const app_manifest_t *manifest, app_source_t source)
 {
@@ -293,6 +314,13 @@ int app_manager_install(const char *name, const void *binary, size_t size,
     {
         LOG_ERR("App too large: %zu > %dKB", size, CONFIG_AKIRA_APP_MAX_SIZE_KB);
         return -EFBIG;
+    }
+
+    /* Reject an incompatible embedded manifest before touching the registry. */
+    ret = abi_gate(binary, size, NULL, 0);
+    if (ret < 0)
+    {
+        return ret;
     }
 
     k_mutex_lock(&g_registry_mutex, K_FOREVER);
@@ -322,17 +350,19 @@ int app_manager_install(const char *name, const void *binary, size_t size,
         /* Update existing app */
         LOG_INF("Updating existing app: %s", app_name);
 
-        /* Stop if running */
-        if (existing->state == APP_STATE_RUNNING && existing->container_id >= 0)
-        {
-            akira_runtime_stop(existing->container_id);
-        }
+        /* Zero container_id under the lock first so a second concurrent install
+         * thread will see -1 and skip the destroy even if akira_runtime_stop()
+         * momentarily drops g_registry_mutex internally. */
+        int old_cid = existing->container_id;
+        existing->container_id = -1;
 
-        /* Destroy old container */
-        if (existing->container_id >= 0)
+        if (old_cid >= 0)
         {
-            akira_runtime_destroy(existing->container_id);
-            existing->container_id = -1;
+            if (existing->state == APP_STATE_RUNNING)
+            {
+                akira_runtime_stop(old_cid);
+            }
+            akira_runtime_destroy(old_cid);
         }
     }
     else
@@ -404,6 +434,8 @@ int app_manager_install(const char *name, const void *binary, size_t size,
     k_mutex_unlock(&g_registry_mutex);
 
     LOG_INF("Installed app: %s (ID: %d, size: %zu)", app_name, existing->id, size);
+    akira_hooks_emit_app(AKIRA_HOOK_APP_INSTALLED, app_name, existing->id, -1,
+                         existing->version, 0);
     return existing->id;
 }
 
@@ -453,9 +485,10 @@ int app_manager_install_from_path(const char *path)
     strncpy(name, filename, APP_NAME_MAX_LEN - 1);
     name[APP_NAME_MAX_LEN - 1] = '\0';
 
-    /* Remove .wasm or .aot extension */
+    /* Remove .wasm or .aot or .akpkg extension */
     char *ext = strstr(name, ".wasm");
     if (!ext) ext = strstr(name, ".aot");
+    if (!ext) ext = strstr(name, ".akpkg");
     if (ext)
     {
         *ext = '\0';
@@ -470,6 +503,13 @@ int app_manager_install_from_path(const char *path)
     else if (strstr(path, "/usb/"))
     {
         source = APP_SOURCE_USB;
+    }
+
+    /* Detect .akpkg (gzip-compressed tar) and route through the akpkg installer */
+    if (akpkg_is_gzip(buffer, (size_t)bytes_read)) {
+        int r = app_manager_install_akpkg(name, APP_NAME_MAX_LEN, buffer, (size_t)bytes_read, source);
+        akira_free_buffer(buffer);
+        return r;
     }
 
     /* Try to load manifest — heap-allocate to avoid blowing the shell stack */
@@ -490,6 +530,12 @@ int app_manager_install_from_path(const char *path)
         json[mf_size] = '\0';
         if (app_manifest_parse(json, mf_size, &manifest) == 0)
         {
+            int gate = abi_gate(buffer, size, json, (size_t)mf_size);
+            if (gate < 0) {
+                akira_free_buffer(buffer);
+                akira_free_buffer(json);
+                return gate;
+            }
             int ret = app_manager_install(name, buffer, size, &manifest, source);
             akira_free_buffer(buffer);
             if (ret > 0) {
@@ -561,6 +607,7 @@ int app_manager_uninstall(const char *name)
     k_mutex_unlock(&g_registry_mutex);
 
     LOG_INF("Uninstalled app: %s", name);
+    akira_hooks_emit_app(AKIRA_HOOK_APP_UNINSTALLED, name, -1, -1, NULL, 0);
     return 0;
 }
 
@@ -642,17 +689,26 @@ int app_manager_start(const char *name)
         }
 
         /* Install into Akira runtime (saves binary + creates container). */
-        char manifest_json[512] = {0};
+        char *manifest_json = NULL;
         char json_path[APP_PATH_MAX_LEN];
         snprintf(json_path, sizeof(json_path), "%s/%03d_%s.json",
                  APPS_DIR, app->id, app->name);
         ssize_t json_len = -1;
         if (fs_manager_exists(json_path)) {
-            json_len = fs_manager_read_file(json_path, manifest_json,
-                                           sizeof(manifest_json) - 1);
-            if (json_len > 0) {
-                manifest_json[json_len] = '\0';
-                LOG_INF("Using stored manifest JSON for %s (%zd bytes)", name, json_len);
+            ssize_t json_file_size = fs_manager_get_size(json_path);
+            if (json_file_size > 0) {
+                manifest_json = akira_malloc_buffer((size_t)json_file_size + 1);
+                if (manifest_json) {
+                    json_len = fs_manager_read_file(json_path, manifest_json,
+                                                    (size_t)json_file_size);
+                    if (json_len > 0) {
+                        manifest_json[json_len] = '\0';
+                        LOG_INF("Using stored manifest JSON for %s (%zd bytes)", name, json_len);
+                    } else {
+                        akira_free_buffer(manifest_json);
+                        manifest_json = NULL;
+                    }
+                }
             }
         }
 
@@ -661,6 +717,7 @@ int app_manager_start(const char *name)
             json_len > 0 ? manifest_json : NULL,
             json_len > 0 ? (size_t)json_len : 0);
         akira_free_buffer(buffer);
+        akira_free_buffer(manifest_json);
 
         if (load_ret < 0)
         {
@@ -716,6 +773,8 @@ int app_manager_start(const char *name)
     char lc_name[APP_NAME_MAX_LEN];
     strncpy(lc_name, app->name, APP_NAME_MAX_LEN);
     k_mutex_unlock(&g_registry_mutex);
+
+    akira_hooks_emit_app(AKIRA_HOOK_APP_STARTED, lc_name, -1, container_id, NULL, 0);
 
 #ifdef CONFIG_AKIRA_WASM_IPC
     {
@@ -907,6 +966,17 @@ int app_manager_list(app_info_t *out_list, int max_count)
             out_list[count].stack_kb = g_registry[i].stack_kb;
             out_list[count].crash_count = g_registry[i].crash_count;
             out_list[count].auto_restart = g_registry[i].restart.enabled;
+            out_list[count].has_update = g_registry[i].has_update;
+            strncpy(out_list[count].available_version, g_registry[i].available_version,
+                   APP_VERSION_MAX_LEN);
+            if (g_registry[i].container_id >= 0) {
+                akira_runtime_get_commands_json(g_registry[i].container_id,
+                        out_list[count].commands_json, sizeof(out_list[count].commands_json));
+                out_list[count].cap_mask = akira_runtime_get_cap_mask(g_registry[i].container_id);
+            } else {
+                strncpy(out_list[count].commands_json, "[]", sizeof(out_list[count].commands_json));
+                out_list[count].cap_mask = 0;
+            }
             count++;
         }
     }
@@ -924,6 +994,16 @@ int app_manager_list(app_info_t *out_list, int max_count)
             out_list[count].stack_kb = 0;
             out_list[count].crash_count = 0;
             out_list[count].auto_restart = false;
+            out_list[count].has_update = false;
+            out_list[count].available_version[0] = '\0';
+            if (g_transient_apps[i].container_id >= 0) {
+                akira_runtime_get_commands_json(g_transient_apps[i].container_id,
+                        out_list[count].commands_json, sizeof(out_list[count].commands_json));
+                out_list[count].cap_mask = akira_runtime_get_cap_mask(g_transient_apps[i].container_id);
+            } else {
+                strncpy(out_list[count].commands_json, "[]", sizeof(out_list[count].commands_json));
+                out_list[count].cap_mask = 0;
+            }
             count++;
         }
     }
@@ -931,6 +1011,32 @@ int app_manager_list(app_info_t *out_list, int max_count)
 
     k_mutex_unlock(&g_registry_mutex);
     return count;
+}
+
+app_info_t *app_manager_list_alloc(int *out_count)
+{
+    if (!out_count)
+    {
+        return NULL;
+    }
+
+    app_info_t *list = akira_malloc_buffer(sizeof(app_info_t) * APP_MANAGER_LIST_CAPACITY);
+    if (!list)
+    {
+        *out_count = -ENOMEM;
+        return NULL;
+    }
+
+    int count = app_manager_list(list, APP_MANAGER_LIST_CAPACITY);
+    if (count < 0)
+    {
+        akira_free_buffer(list);
+        *out_count = count;
+        return NULL;
+    }
+
+    *out_count = count;
+    return list;
 }
 
 int app_manager_get_info(const char *name, app_info_t *out_info)
@@ -958,6 +1064,16 @@ int app_manager_get_info(const char *name, app_info_t *out_info)
     out_info->stack_kb = app->stack_kb;
     out_info->crash_count = app->crash_count;
     out_info->auto_restart = app->restart.enabled;
+    out_info->has_update = app->has_update;
+    strncpy(out_info->available_version, app->available_version, APP_VERSION_MAX_LEN);
+    if (app->container_id >= 0) {
+        akira_runtime_get_commands_json(app->container_id, out_info->commands_json,
+                sizeof(out_info->commands_json));
+        out_info->cap_mask = akira_runtime_get_cap_mask(app->container_id);
+    } else {
+        strncpy(out_info->commands_json, "[]", sizeof(out_info->commands_json));
+        out_info->cap_mask = 0;
+    }
 
     k_mutex_unlock(&g_registry_mutex);
     return 0;
@@ -982,6 +1098,30 @@ app_state_t app_manager_get_state(const char *name)
     k_mutex_unlock(&g_registry_mutex);
 
     return state;
+}
+
+int app_manager_set_update_available(const char *name, const char *version)
+{
+    if (!g_initialized || !name || !version)
+    {
+        return -EINVAL;
+    }
+
+    k_mutex_lock(&g_registry_mutex, K_FOREVER);
+    app_entry_t *app = find_app_by_name(name);
+    if (!app)
+    {
+        k_mutex_unlock(&g_registry_mutex);
+        return -ENOENT;
+    }
+
+    app->has_update = true;
+    strncpy(app->available_version, version, APP_VERSION_MAX_LEN - 1);
+    app->available_version[APP_VERSION_MAX_LEN - 1] = '\0';
+
+    k_mutex_unlock(&g_registry_mutex);
+    LOG_INF("Update available for %s: %s", name, version);
+    return 0;
 }
 
 int app_manager_get_count(void)
@@ -1166,13 +1306,27 @@ int app_manager_install_end(int session, const app_manifest_t *manifest)
         return -EAGAIN;
     }
 
-    /* Install the app */
-    int ret = app_manager_install(
-        g_sessions[session].name,
-        g_sessions[session].buffer,
-        g_sessions[session].total_size,
-        manifest,
-        g_sessions[session].source);
+    /* Auto-detect .akpkg (gzip) and dispatch accordingly */
+    int ret;
+    if (akpkg_is_gzip(g_sessions[session].buffer, g_sessions[session].received))
+    {
+        LOG_INF("install_end: detected .akpkg, decompressing session %d", session);
+        ret = app_manager_install_akpkg(
+            g_sessions[session].name, APP_NAME_MAX_LEN,
+            g_sessions[session].buffer,
+            g_sessions[session].total_size,
+            g_sessions[session].source);
+    }
+    else
+    {
+        /* Install the app */
+        ret = app_manager_install(
+            g_sessions[session].name,
+            g_sessions[session].buffer,
+            g_sessions[session].total_size,
+            manifest,
+            g_sessions[session].source);
+    }
 
     /* Clean up session */
     akira_free_buffer(g_sessions[session].buffer);
@@ -1243,8 +1397,9 @@ int app_manifest_parse(const char *json, size_t json_len, app_manifest_t *out_ma
     if (simple_json_get_int(json, json_len, "heap_kb", &tmp) == 0) out_manifest->heap_kb = (uint16_t)tmp;
     if (simple_json_get_int(json, json_len, "stack_kb", &tmp) == 0) out_manifest->stack_kb = (uint16_t)tmp;
 
-    /* Parse permissions/capabilities using the dedicated parser */
-    out_manifest->permissions = (uint16_t)parse_capabilities_mask(json, json_len);
+    /* Capabilities are not parsed here. When the app is loaded, the runtime
+     * derives the enforced 64-bit mask from this same JSON (manifest_parser.c);
+     * the legacy 16-bit `permissions` field stays 0. */
 
 
     LOG_DBG("Parsed manifest: name=%s, version=%s, heap=%dKB, stack=%dKB",
@@ -1335,6 +1490,20 @@ static int registry_load(void)
         return -EINVAL;
     }
 
+    /* Verify CRC: temporarily zero the crc field, compute, restore */
+    if (header->crc != 0)
+    {
+        uint32_t stored_crc = header->crc;
+        header->crc = 0;
+        uint32_t computed = crc32_ieee(buffer, read);
+        header->crc = stored_crc;
+        if (computed != stored_crc)
+        {
+            LOG_WRN("Registry CRC mismatch (stored=0x%08x computed=0x%08x)", stored_crc, computed);
+            return -EIO;
+        }
+    }
+
     /* Read entries */
     int count = header->app_count;
     if (count > CONFIG_AKIRA_APP_MAX_INSTALLED)
@@ -1370,13 +1539,13 @@ static int registry_save(void)
     uint8_t buffer[sizeof(registry_header_t) + CONFIG_AKIRA_APP_MAX_INSTALLED * sizeof(app_entry_t)];
     size_t offset = 0;
 
-    /* Write header */
+    /* Write header with crc=0 placeholder; will be patched after entries are written */
     registry_header_t header = {
         .magic = REGISTRY_MAGIC,
         .version = REGISTRY_VERSION,
         .app_count = g_app_count,
         .reserved = 0,
-        .crc = 0, /* TODO: Calculate CRC */
+        .crc = 0,
     };
 
     memcpy(buffer, &header, sizeof(header));
@@ -1391,6 +1560,10 @@ static int registry_save(void)
             offset += sizeof(app_entry_t);
         }
     }
+
+    /* Patch CRC over the entire serialized payload (header crc field = 0) */
+    uint32_t crc = crc32_ieee(buffer, offset);
+    ((registry_header_t *)buffer)->crc = crc;
 
     /* Save using fs_manager (handles RAM fallback) */
     ssize_t written = fs_manager_write_file(REGISTRY_PATH, buffer, offset);
@@ -1512,10 +1685,10 @@ static int delete_app_binary(const char *name)
         return -ENOENT;
     }
 
-    /* Delete both .wasm and .aot variants if they exist */
+    /* Delete .wasm, .aot, and .json variants if they exist */
     char path[APP_PATH_MAX_LEN];
-    static const char *exts[] = {".wasm", ".aot"};
-    for (int i = 0; i < 2; i++) {
+    static const char *exts[] = {".wasm", ".aot", ".json"};
+    for (int i = 0; i < 3; i++) {
         snprintf(path, sizeof(path), "%s/%03d_%s%s", APPS_DIR, app->id, name, exts[i]);
         int ret = fs_manager_delete_file(path);
         if (ret < 0 && ret != -ENOENT)
@@ -1634,6 +1807,12 @@ static void app_manager_on_runtime_exit(int slot, int exit_code)
 #endif /* CONFIG_AKIRA_SD_XIP */
 
     k_mutex_unlock(&g_registry_mutex);
+
+    /* Emit a lifecycle event: a non-zero exit is a crash, zero is a clean stop. */
+    if (lc_name[0] != '\0') {
+        akira_hooks_emit_app(exit_code != 0 ? AKIRA_HOOK_APP_CRASHED : AKIRA_HOOK_APP_STOPPED,
+                             lc_name, -1, -1, NULL, exit_code);
+    }
 
 #ifdef CONFIG_AKIRA_WASM_IPC
     if (lc_state >= 0) {
@@ -1819,3 +1998,147 @@ int app_manager_run_from_sd(const char *name_or_path)
     return 0;
 }
 #endif /* CONFIG_AKIRA_SD_XIP */
+
+/* ===== .akpkg install ===== */
+
+int app_manager_install_akpkg(char *name, size_t name_size,
+                              const uint8_t *pkg, size_t pkg_len,
+                              app_source_t source)
+{
+    if (!g_initialized) {
+        return -ENODEV;
+    }
+    if (!pkg || pkg_len == 0) {
+        return -EINVAL;
+    }
+    if (!akpkg_is_gzip(pkg, pkg_len)) {
+        LOG_ERR("akpkg: buffer is not a gzip stream");
+        return -EINVAL;
+    }
+
+    /* --- Decompress --- */
+    /* ISIZE is at the last 4 bytes; for files < 4 GiB this is the exact size. */
+    size_t isize = (size_t)pkg[pkg_len - 4]
+                 | ((size_t)pkg[pkg_len - 3] << 8)
+                 | ((size_t)pkg[pkg_len - 2] << 16)
+                 | ((size_t)pkg[pkg_len - 1] << 24);
+
+    if (isize == 0 || isize > 4u * 1024u * 1024u) {
+        LOG_ERR("akpkg: implausible ISIZE %zu", isize);
+        return -EINVAL;
+    }
+
+    uint8_t *tar_buf = akira_malloc_buffer(isize);
+    if (!tar_buf) {
+        LOG_ERR("akpkg: cannot allocate %zu bytes for decompressed tar", isize);
+        return -ENOMEM;
+    }
+
+    ssize_t tar_len = akpkg_inflate(pkg, pkg_len, tar_buf, isize);
+    if (tar_len < 0) {
+        LOG_ERR("akpkg: inflate failed (%zd)", tar_len);
+        akira_free_buffer(tar_buf);
+        return (int)tar_len;
+    }
+
+    /* --- Extract tar entries --- */
+    const uint8_t *wasm_ptr;   size_t wasm_size;
+    const char    *mfst_ptr;   size_t mfst_size;
+    const uint8_t *model_ptr;  size_t model_size;
+    const uint8_t *d2_sig;     size_t d2_sig_size;
+
+    int ret = akpkg_tar_extract(tar_buf, (size_t)tar_len,
+                                &wasm_ptr, &wasm_size,
+                                &mfst_ptr, &mfst_size,
+                                &model_ptr, &model_size,
+                                &d2_sig, &d2_sig_size);
+    if (ret) {
+        LOG_ERR("akpkg: tar extraction failed (%d)", ret);
+        akira_free_buffer(tar_buf);
+        return ret;
+    }
+
+    LOG_INF("akpkg: wasm=%zu B  manifest=%zu B", wasm_size, mfst_size);
+
+    /* --- PQC verification (Dilithium-2) — delegated to AkiraPlatform --- */
+    ret = app_verify_pqc_sig((const uint8_t *)mfst_ptr, mfst_size,
+                             wasm_ptr, wasm_size,
+                             model_ptr, model_size,
+                             d2_sig, d2_sig_size);
+    if (ret != 0) {
+        LOG_ERR("akpkg: PQC signature check failed (%d)", ret);
+        akira_free_buffer(tar_buf);
+        return -EACCES;
+    }
+
+    /* --- Determine app name (use caller buffer directly) --- */
+    if (!name || name_size == 0) {
+        akira_free_buffer(tar_buf);
+        return -EINVAL;
+    }
+    if (name[0] == '\0') {
+        strncpy(name, "uploaded_app", name_size - 1);
+        name[name_size - 1] = '\0';
+    }
+    /* Alias for readability inside this function */
+    char *app_name = name;
+
+    /* --- Parse manifest --- */
+    app_manifest_t manifest;
+    bool has_manifest = false;
+
+    if (mfst_size >= 4096u) {
+        LOG_ERR("akpkg manifest too large: %zu bytes", mfst_size);
+        akira_free_buffer(tar_buf);
+        return -EFBIG;
+    }
+    if (mfst_size > 0) {
+        /* app_manifest_parse requires a null-terminated string. */
+        char *json_copy = akira_malloc_buffer(mfst_size + 1u);
+        if (json_copy) {
+            memcpy(json_copy, mfst_ptr, mfst_size);
+            json_copy[mfst_size] = '\0';
+            int gate = abi_gate(wasm_ptr, wasm_size, json_copy, mfst_size);
+            if (gate < 0) {
+                akira_free_buffer(json_copy);
+                akira_free_buffer(tar_buf);
+                return gate;
+            }
+            if (app_manifest_parse(json_copy, mfst_size, &manifest) == 0) {
+                has_manifest = true;
+                /* Manifest name always takes precedence over the caller-supplied name.
+                 * Write back into the caller's buffer so they see the final name. */
+                if (manifest.name[0]) {
+                    strncpy(name, manifest.name, name_size - 1);
+                    name[name_size - 1] = '\0';
+                }
+            }
+            akira_free_buffer(json_copy);
+        }
+    }
+
+    /* --- Install the WASM binary --- */
+    int app_id = app_manager_install(app_name, wasm_ptr, wasm_size,
+                                     has_manifest ? &manifest : NULL,
+                                     source);
+
+    /* --- Persist raw manifest JSON for app_manager_start() --- */
+    if (app_id > 0 && mfst_size > 0) {
+        char json_path[APP_PATH_MAX_LEN];
+        snprintf(json_path, sizeof(json_path),
+                 "%s/%03d_%s.json", APPS_DIR, (uint8_t)app_id, app_name);
+        ssize_t written = fs_manager_write_file(json_path, mfst_ptr, mfst_size);
+        if (written < 0) {
+            LOG_WRN("akpkg: failed to save manifest JSON to %s (%zd)",
+                    json_path, written);
+        }
+    }
+
+    akira_free_buffer(tar_buf);
+
+    if (app_id > 0) {
+        LOG_INF("akpkg: installed '%s' (id=%d, wasm=%zu B)",
+                app_name, app_id, wasm_size);
+    }
+    return app_id;
+}

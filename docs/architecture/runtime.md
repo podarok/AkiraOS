@@ -1,3 +1,10 @@
+---
+layout: default
+title: AkiraRuntime
+parent: Architecture
+nav_order: 2
+---
+
 # AkiraRuntime Architecture
 
 **Custom WebAssembly runtime for embedded systems.**
@@ -10,7 +17,7 @@ AkiraRuntime is a purpose-built WASM execution environment designed for resource
 
 **Key Features:**
 - Chunked file loading (50% less peak memory)
-- Inline capability checks (~60 ns overhead)
+- Capability check on every guarded native call ([overhead](../resources/performance.md#capability-guard-overhead) not yet measured)
 - Per-app memory quotas (prevents exhaustion)
 - Embedded manifest support
 - Custom native APIs (not WASI)
@@ -123,7 +130,35 @@ typedef struct {
 - **STOPPED** - Paused by stop() call
 - **ERROR** - Runtime error occurred
 
-**Limits:** 8 concurrent app instances default (adequate for embedded use cases). Note that AkiraOS uses a Thread-per-App Polling Model, meaning each application runs in an isolated Zephyr thread. Applications MUST yield control manually within tight loops using `delay()` to prevent system starvation.
+**Limits:** see [App limits](#app-limits). AkiraOS uses a Thread-per-App Polling Model, meaning each application runs in an isolated Zephyr thread. Applications MUST yield control manually within tight loops using `delay()` to prevent system starvation.
+
+### App limits
+
+"8 installed · 2 running" are Kconfig defaults, not fixed limits of the runtime.
+Three options bound how many apps a device can hold and run:
+
+| Option | Default | Range | What it costs |
+|--------|---------|-------|---------------|
+| `CONFIG_AKIRA_APP_MAX_INSTALLED` | 8 | 4–16 | One `app_entry_t` per slot in the app registry: a static RAM array (`g_registry[]` in `app_manager.c`), plus a stack buffer of the same size each time the registry is loaded from or saved to flash. App binaries live on the filesystem and do not count against it. |
+| `CONFIG_AKIRA_APP_MAX_RUNNING` | 2 | 1–4 | Apps running at the same time. Each one needs its own WAMR instance (linear memory and heap, sized by its manifest or `CONFIG_AKIRA_APP_DEFAULT_HEAP_KB`) and its own thread stack (`CONFIG_AKIRA_WASM_APP_STACK_SIZE`). App stacks always live in internal SRAM, never PSRAM; on ESP32-S3 that is the scarcest memory. |
+| `CONFIG_MAX_CONTAINERS` | 8 | — | WASM instances the runtime can keep loaded. The effective limit on running apps is the smaller of this and `CONFIG_AKIRA_APP_MAX_RUNNING`. |
+
+Boards override these in `snippets/akira-board/boards/*.conf` and
+`snippets/akira-reference/boards/*.conf`. For example, AkiraConsole sets
+`CONFIG_MAX_CONTAINERS=2`, and `nucleo_l476rg` sets 4 installed, 1 running and 1
+container.
+
+To change them, set the options in your board or product `.conf`:
+
+```
+CONFIG_AKIRA_APP_MAX_INSTALLED=16
+CONFIG_AKIRA_APP_MAX_RUNNING=3
+CONFIG_MAX_CONTAINERS=3
+```
+
+Raising `CONFIG_AKIRA_APP_MAX_INSTALLED` is safe. Lowering it below the number of apps
+already installed makes the stored registry fail its CRC check on the next boot. The
+device then starts with an empty registry, and the apps must be installed again.
 
 ### Chunked File Loader
 
@@ -191,51 +226,118 @@ if (!(cap_mask & CAP_BIT)) return -EACCES;  ← FAST PATH
 Actual API implementation
 ```
 
-**Performance:**
-- ~60 ns native call overhead
-- Inline capability checks (no function call overhead)
-- Branch prediction friendly
+**Performance:** not yet measured, see [Capability Guard overhead](../resources/performance.md#capability-guard-overhead).
+The `AKIRA_CHECK_CAP_OR_RETURN` macro is inlined at each call site, but the check itself
+calls `akira_security_check_exec()`, which looks up the app's `cap_mask` through WAMR.
 - Planned: static jump table for <50 ns
+
+#### Implementing a Native Function
+
+Every native function follows the same three-step pattern: capability check, pointer translation, implementation.
+
+**1. Registration — WAMR signature string**
+
+Functions are registered in `src/api/akira_export_api.c`:
+
+```c
+{"my_func", (void *)akira_native_my_func, "(i*~)i", NULL},
+//                                          ^^^^
+//                                          WAMR type signature
+```
+
+Signature character reference:
+
+| Char | WASM type | C parameter type | Notes |
+|------|-----------|-----------------|-------|
+| `i`  | i32       | `int32_t` / `uint32_t` | plain integer |
+| `I`  | i64       | `int64_t` / `uint64_t` | 64-bit integer |
+| `f`  | f32       | `float`         | |
+| `F`  | f64       | `double`        | |
+| `*`  | i32 ptr   | `const T *` or `T *` | **See pointer rule below** |
+| `~`  | i32 len   | `uint32_t`      | **Must immediately follow `*`** |
+| `$`  | i32 ptr   | `const char *`  | null-terminated string pointer |
+| `V`  | void      | —               | return type only |
+
+**2. Pointer handling — the `*~` rule**
+
+When a signature contains `*~`, WAMR validates the `[ptr, ptr+len)` range against the WASM linear memory and **converts the pointer to a native address before calling your function**. The C parameter must be an actual pointer type, not `uint32_t`:
+
+```c
+// WRONG — double-converts; wasm_runtime_addr_app_to_native returns NULL
+int akira_native_my_func(wasm_exec_env_t env, uint32_t buf_ptr, uint32_t len) {
+    uint8_t *buf = wasm_runtime_addr_app_to_native(
+        wasm_runtime_get_module_inst(env), buf_ptr);  // ← always NULL for *~ params
+    ...
+}
+
+// RIGHT — WAMR already converted buf_ptr to a native pointer
+int akira_native_my_func(wasm_exec_env_t env, const uint8_t *buf, uint32_t len) {
+    if (!buf || len == 0) return -EINVAL;
+    // use buf directly — it points into WASM linear memory
+    ...
+}
+```
+
+Only use `wasm_runtime_addr_app_to_native()` when the signature uses bare `i` for a pointer (passing a raw WASM address as an integer). The `rf_send` function (`"(*i)i"`) is a historical example of this pattern — bare `*` without `~` does _not_ auto-convert.
+
+**3. Buffer allocation — use PSRAM**
+
+On boards with `CONFIG_AKIRA_PSRAM=y` (e.g. AkiraConsole), `k_malloc()` draws from the ~79 KB DRAM system heap, which BLE and WiFi stacks keep near-exhausted at runtime. Any native function that needs to copy or retain data longer than the call must use `akira_malloc_buffer()` instead:
+
+```c
+#include "lib/mem_helper.h"
+
+// WRONG — fails at runtime when BLE is active
+s->buf = k_malloc(size);
+
+// RIGHT — allocates from PSRAM via shared_multi_heap
+s->buf = akira_malloc_buffer(size);
+// ... use s->buf ...
+akira_free_buffer(s->buf);  // paired free
+```
+
+`akira_malloc_buffer()` calls `shared_multi_heap_alloc(SMH_REG_ATTR_EXTERNAL, size)`, which routes to PSRAM on ESP32-S3 and falls back to DRAM on boards without PSRAM. Always pair it with `akira_free_buffer()`.
+
+**Complete minimal example:**
+
+```c
+// src/api/akira_example_api.c
+
+#include "lib/mem_helper.h"
+#include <runtime/security.h>
+
+// Registered as: {"example_process", akira_native_example_process, "(i*~)i", NULL}
+int akira_native_example_process(wasm_exec_env_t exec_env,
+                                  int32_t mode,
+                                  const uint8_t *data, uint32_t data_len)
+{
+    AKIRA_CHECK_CAP_OR_RETURN(exec_env, AKIRA_CAP_MY_CAP, -EACCES);
+
+    if (!data || data_len == 0)
+        return -EINVAL;
+
+    // data is a native pointer — no addr_app_to_native needed
+    uint8_t *work = akira_malloc_buffer(data_len);
+    if (!work)
+        return -ENOMEM;
+
+    memcpy(work, data, data_len);
+    /* ... process work buf ... */
+    akira_free_buffer(work);
+    return 0;
+}
+```
 
 ### Security Layer
 
 Custom capability-based access control system.
 
-**Capability Bits (23 total):**
-```c
-// Hardware Access (Bits 0-4)
-#define AKIRA_CAP_DISPLAY_WRITE  (1U << 0)
-#define AKIRA_CAP_INPUT_READ     (1U << 1)
-#define AKIRA_CAP_INPUT_WRITE    (1U << 2)
-#define AKIRA_CAP_SENSOR_READ    (1U << 3)
-#define AKIRA_CAP_RF_TRANSCEIVE  (1U << 4)
-
-// Communication (Bits 5, 8, 15)
-#define AKIRA_CAP_BLE            (1U << 5)
-#define AKIRA_CAP_NETWORK        (1U << 8)
-#define AKIRA_CAP_HID            (1U << 15)
-
-// Storage (Bits 6-7)
-#define AKIRA_CAP_STORAGE_READ   (1U << 6)
-#define AKIRA_CAP_STORAGE_WRITE  (1U << 7)
-
-// Peripherals (Bits 9-10, 11-14)
-#define AKIRA_CAP_GPIO_READ      (1U << 9)
-#define AKIRA_CAP_GPIO_WRITE     (1U << 10)
-#define AKIRA_CAP_TIMER          (1U << 11)
-#define AKIRA_CAP_UART           (1U << 12)
-#define AKIRA_CAP_I2C            (1U << 13)
-#define AKIRA_CAP_PWM            (1U << 14)
-
-// System & App Control (Bits 16-22)
-#define AKIRA_CAP_APP_CONTROL    (1U << 16)  // Start/stop apps
-#define AKIRA_CAP_IPC            (1U << 17)  // Inter-process communication
-#define AKIRA_CAP_APP_SWITCH     (1U << 18)  // Switch to another app
-#define AKIRA_CAP_MEMORY         (1U << 19)  // Quota-enforced heap allocation
-#define AKIRA_CAP_APP_INFO       (1U << 20)  // Read app status/list
-#define AKIRA_CAP_POWER_READ     (1U << 21)  // Battery level queries
-#define AKIRA_CAP_POWER_CTRL     (1U << 22)  // Sleep mode control
-```
+**Capability Bits:** 36 capabilities in a 64-bit mask (`1ULL << 0` ..
+`1ULL << 35`), defined in `src/runtime/security.h`. The full list — hardware
+access, storage, peripherals, system/app control, and the elevated
+OTA/WiFi-inject/Matter/MQTT capabilities — is documented in
+[security.md](security.md#2-capability-system-akiraruntime-layer), which is
+kept in sync with the header. Do not maintain a second copy here.
 
 **Inline Enforcement:**
 ```c
@@ -357,12 +459,12 @@ AkiraRuntime supports two execution modes:
 **1. Interpreter Mode (.wasm)**
 - Universal bytecode execution
 - Runs on all platforms
-- Baseline performance (1x)
+- WAMR classic interpreter (the fast interpreter is not enabled)
 - Default mode for uploaded `.wasm` files
 
 **2. AOT Mode (.aot)**
-- Native machine code execution
-- 10-50x faster than interpreter
+- Native machine code execution, no bytecode decoding at run time
+- Speed-up over the classic interpreter [not yet measured](../resources/performance.md#webassembly-execution-speed)
 - Architecture-specific binaries
 - Requires pre-compilation with `wamrc`
 - Currently enabled for ESP32-S3 (Xtensa)
@@ -379,11 +481,11 @@ See [AOT Compilation Architecture](aot-compilation.md) for detailed guide.
 
 | Metric | Value | Target |
 |--------|-------|--------|
-| Native Call Overhead | ~60ns | <50ns |
-| WASM Load Time (100KB) | ~80ms | <50ms |
+| Native Call Overhead | [Not yet measured](../resources/performance.md#capability-guard-overhead) | <50ns |
+| WASM Load Time (100KB) | Not yet measured | <50ms |
 | Memory Usage (per app) | 64-128KB | Configurable |
 | Peak Load Memory | 16KB | Streaming |
-| App Switch Latency | <1ms | <500μs |
+| App Switch Latency | Not yet measured | <500μs |
 
 ## Application Lifecycle
 
@@ -428,3 +530,7 @@ stateDiagram-v2
 - [Security Model](security.md)
 - [Native API Reference](../api-reference/native-api.md)
 - [Building WASM Apps](../development/building-apps.md)
+
+---
+
+*Last updated: 2026-09-14 (AkiraOS v1.6.7)*

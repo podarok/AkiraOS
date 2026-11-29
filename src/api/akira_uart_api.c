@@ -116,7 +116,7 @@ int akira_native_uart_open(wasm_exec_env_t exec_env,
         return -EBUSY;
     }
 
-    const struct device *dev = device_get_binding(s_uart_names[port_id]);
+    const struct device *dev = device_get_by_dt_nodelabel(s_uart_names[port_id]);
     if (!dev || !device_is_ready(dev)) {
         LOG_ERR("uart_open: device %s not ready", s_uart_names[port_id]);
         return -ENODEV;
@@ -228,3 +228,19 @@ int akira_native_uart_close(wasm_exec_env_t exec_env, int32_t handle)
 int akira_uart_api_init(void) { return 0; }
 
 #endif /* CONFIG_AKIRA_WASM_RUNTIME */
+
+/* ===== WASM exports =====
+ * Registered with WAMR by the native API registry (akira_native_registry.h).
+ * Import names and signatures are WASM ABI: see docs/api-stability-policy.md. */
+#if defined(CONFIG_AKIRA_WASM_RUNTIME) && defined(CONFIG_AKIRA_WASM_API) && (defined(CONFIG_AKIRA_WASM_UART))
+#include <akira_native_registry.h>
+
+static const NativeSymbol akira_uart_natives[] = {
+    {"uart_open", (void *)akira_native_uart_open, "(ii)i", NULL},
+    {"uart_write", (void *)akira_native_uart_write, "(i*~)i", NULL},
+    {"uart_read", (void *)akira_native_uart_read, "(i*~)i", NULL},
+    {"uart_close", (void *)akira_native_uart_close, "(i)i", NULL},
+};
+
+AKIRA_NATIVE_API_DEFINE(akira_uart_api, "env", akira_uart_natives);
+#endif

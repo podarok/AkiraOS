@@ -69,11 +69,18 @@
 			"chrono": "c",
 			"cstdlib": "c",
 			"cstdint": "c",
-			"*.overlay": "cpp",
+			"*.overlay": "dts",
+			"*.dts": "dts",
+			"*.dtsi": "dts",
 			"cerrno": "c",
 			"regex": "cpp"
 		},
 		"editor.formatOnType": true,
+		"[dts]": {
+			"editor.formatOnSave": false,
+			"editor.formatOnType": false,
+			"editor.formatOnPaste": false
+		},
 		"cortex-debug.variableUseNaturalFormat": false,
 		"git.ignoreLimitWarning": true,
 		"cSpell.words": [
@@ -109,7 +116,7 @@
 			{
 				"label": "2. Build for ${input:board}",
 				"type": "shell",
-				"command": "cd .. && unset ZEPHYR_BASE && west build --pristine -b ${input:board} ${workspaceFolder} -d build -- -DMODULE_EXT_ROOT=${workspaceFolder}",
+				"command": "cd .. && unset ZEPHYR_BASE && west build --pristine -b ${input:board} ${workspaceFolder} -d build",
 				"group": {
 					"kind": "build",
 					"isDefault": true
